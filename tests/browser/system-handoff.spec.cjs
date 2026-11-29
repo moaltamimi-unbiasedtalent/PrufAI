@@ -102,17 +102,14 @@ test("System handoff remains gated for tenant users and platform users without s
     const context = await browser.newContext();
     try {
       const page = await context.newPage();
+      const identity = await login(page, limitedPlatform ? "platform.admin@demo.prufai.local" : "golden.candidate@demo.prufai.local");
       if (limitedPlatform) {
-        // Restricted identity projection is only a UI-gating negative control;
-        // it is not claimed as a server-side permission grant or denial.
-        await page.route("**/api/v1/auth/me", async (route) => {
-          const response = await route.fetch();
-          const profile = await response.json();
-          profile.platform_permissions = profile.platform_permissions.filter((p) => p !== "platform.system.read");
-          await route.fulfill({ response, json: profile });
-        });
+        // Reuse the profile already obtained through real UI authentication.
+        // This is a UI-only denial control, not a server-side permission grant.
+        // No additional credential-bearing APIRequestContext fetch is needed.
+        const profile = { ...identity.profile, platform_permissions: identity.profile.platform_permissions.filter((p) => p !== "platform.system.read") };
+        await page.route("**/api/v1/auth/me", (route) => route.fulfill({ status: 200, json: profile }));
       }
-      await login(page, limitedPlatform ? "platform.admin@demo.prufai.local" : "golden.candidate@demo.prufai.local");
       let systemRequests = 0;
       page.on("request", (request) => { if (new URL(request.url()).pathname === systemPath) systemRequests += 1; });
       await page.goto("/control-center/system");

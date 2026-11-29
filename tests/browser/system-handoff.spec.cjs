@@ -1,5 +1,8 @@
 const { test, expect } = require("@playwright/test");
 const { login } = require("./support.cjs");
+
+// Authenticated failures stay in the existing private, cleaned enrollment project.
+test.use({ trace: "off", screenshot: "off", video: "off" });
 const systemPath = "/api/v1/platform/control-center/system";
 const runbookPrefix = "https://github.com/moaltamimi-unbiasedtalent/PrufAI/blob/abdf5deee05c637100c8500fb32398e963d88726/docs/operations/";
 

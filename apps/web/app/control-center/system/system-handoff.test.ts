@@ -1,5 +1,8 @@
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import * as path from "node:path";
+import * as os from "node:os";
+import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import type { PlatformSystem } from "../control-api";
 import {
@@ -218,5 +221,56 @@ describe("read-only System operator handoff", () => {
           `## ${url.hash.slice(1).replaceAll("-", " ")}`,
         );
     }
+  });
+  it("keeps System authentication failures in the private enrollment project", () => {
+    const browserDir = fileURLToPath(
+      new URL("../../../../../tests/browser/", import.meta.url),
+    );
+    const sandboxModule = {
+      exports: {} as {
+        projects: {
+          name: string;
+          testMatch?: string | string[];
+          testIgnore?: string[];
+          outputDir?: string;
+        }[];
+      },
+    };
+    runInNewContext(
+      readFileSync(path.join(browserDir, "playwright.config.cjs"), "utf8"),
+      {
+        module: sandboxModule,
+        __dirname: browserDir,
+        URL,
+        process: {
+          env: {
+            PRUFAI_E2E_BASE_URL: "http://127.0.0.1:1",
+            PRUFAI_E2E_ALLOW_DEMO: "1",
+            PRUFAI_E2E_ARTIFACT_DIR: "/public/synthetic-uploads",
+            PRUFAI_E2E_ENROLLMENT_CAPTURE: "/private/synthetic/messages.jsonl",
+          },
+        },
+        require: (name: string) => {
+          if (name === "node:path") return path;
+          if (name === "node:os") return os;
+          if (name === "@playwright/test")
+            return { defineConfig: (value: unknown) => value };
+          throw new Error("Unexpected browser configuration dependency");
+        },
+      },
+    );
+    const projects = sandboxModule.exports.projects;
+    const pattern = "**/system-handoff.spec.cjs";
+    expect(
+      projects.find((project) => project.name === "regression")!.testIgnore,
+    ).toContain(pattern);
+    const privateProject = projects.find(
+      (project) => project.name === "enrollment",
+    )!;
+    expect(privateProject.testMatch).toContain(pattern);
+    expect(privateProject.outputDir).toBe("/private/synthetic/browser-results");
+    expect(
+      privateProject.outputDir!.startsWith("/public/synthetic-uploads"),
+    ).toBe(false);
   });
 });

@@ -5,6 +5,7 @@ const { defineConfig } = require("@playwright/test");
 const baseURL = process.env.PRUFAI_E2E_BASE_URL;
 const capture = process.env.PRUFAI_E2E_ENROLLMENT_CAPTURE;
 const enrollmentSpec = "**/pilot-enrollment.spec.cjs";
+const handoffSpec = "**/system-handoff.spec.cjs";
 const lidSpec = "**/standards-technical-lid-practice.spec.cjs";
 if (!baseURL || process.env.PRUFAI_E2E_ALLOW_DEMO !== "1") {
   throw new Error(
@@ -34,7 +35,7 @@ module.exports = defineConfig({
     "results",
   ),
   projects: [
-    { name: "regression", testIgnore: [enrollmentSpec, lidSpec] },
+    { name: "regression", testIgnore: [enrollmentSpec, lidSpec, handoffSpec] },
     {
       name: "lid-practice",
       testMatch: lidSpec,
@@ -44,7 +45,7 @@ module.exports = defineConfig({
     },
     {
       name: "enrollment",
-      testMatch: enrollmentSpec,
+      testMatch: [enrollmentSpec, handoffSpec],
       // Playwright may write a DOM snapshot even with tracing disabled. Keep
       // this project's entire output outside the GitHub upload directory.
       outputDir: capture

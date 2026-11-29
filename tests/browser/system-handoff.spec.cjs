@@ -1,0 +1,121 @@
+const { test, expect } = require("@playwright/test");
+const { login } = require("./support.cjs");
+const systemPath = "/api/v1/platform/control-center/system";
+const runbookPrefix = "https://github.com/moaltamimi-unbiasedtalent/PrufAI/blob/abdf5deee05c637100c8500fb32398e963d88726/docs/operations/";
+
+// Real authentication and System API; only the explicitly named negative cases
+// inject synthetic failures. No diagnostic payload, credential or log upload.
+test("authorized System operator receives accessible read-only handoff without operational requests", async ({ page }) => {
+  await login(page, "platform.admin@demo.prufai.local");
+  const operations = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.startsWith("/api/v1/")) operations.push([request.method(), url.pathname]);
+  });
+  const snapshot = page.waitForResponse((r) => new URL(r.url()).pathname === systemPath && r.status() === 200);
+  await page.goto("/control-center/system");
+  await snapshot;
+  const guide = page.getByRole("region", { name: "Operator handoff", exact: true });
+  await expect(guide.getByRole("heading", { level: 3 })).toHaveCount(4);
+  await expect(guide).toContainText("/health measures process liveness; /ready measures required dependencies");
+  await expect(guide).toContainText("object-write containment: NOT_VERIFIED");
+  await expect(guide).toContainText("TEST_ONLY, not live paging");
+  await expect(guide).toContainText("Persisted queue counts do not prove a running worker");
+  await expect(guide).toContainText("NOT_RESTRICTED_BY_V1 is not execution authorization");
+  const links = guide.getByRole("link");
+  await expect(links).toHaveCount(4);
+  const first = links.first();
+  await first.focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
+  await expect(first).toBeFocused();
+  for (let i = 0; i < 4; i += 1) {
+    const link = links.nth(i);
+    await expect(link).toBeFocused();
+    expect((await link.getAttribute("href")).startsWith(runbookPrefix)).toBe(true);
+    expect(await link.evaluate((element) => getComputedStyle(element).outlineStyle)).not.toBe("none");
+    if (i < 3) await page.keyboard.press("Tab");
+  }
+  await expect(guide.getByRole("button")).toHaveCount(0);
+  expect(operations.filter(([method, path]) => method !== "GET" && !path.startsWith("/api/v1/auth/"))).toEqual([]);
+});
+
+test("System snapshot failures ignore opaque diagnostics and allow explicit read-only recovery", async ({ page }) => {
+  await login(page, "platform.admin@demo.prufai.local");
+  // Install only after login. The canary and getter counter stay in memory.
+  await page.addInitScript(({ suffix }) => {
+    const original = window.fetch.bind(window);
+    window.__systemFailure = { active: true, reads: 0, attempts: 0 };
+    window.fetch = async (...args) => {
+      if (new URL(String(args[0]), location.origin).pathname === suffix) {
+        window.__systemFailure.attempts += 1;
+        if (window.__systemFailure.active) {
+          const error = new Error();
+          Object.defineProperty(error, "message", { get() {
+            window.__systemFailure.reads += 1;
+            return "SYNTHETIC-SYSTEM-DIAGNOSTIC-CANARY";
+          } });
+          throw error;
+        }
+      }
+      return original(...args);
+    };
+  }, { suffix: systemPath });
+  await page.goto("/control-center/system");
+  const alert = page.getByRole("alert").filter({ hasText: "System status could not be verified" });
+  await expect(alert).toContainText("System status could not be verified. Retry to request a new snapshot.");
+  const guide = page.getByRole("region", { name: "Operator handoff", exact: true });
+  await expect(guide).toContainText("No verified snapshot is available");
+  expect(await page.evaluate(() => document.body.textContent.includes("SYNTHETIC-SYSTEM-DIAGNOSTIC-CANARY"))).toBe(false);
+  expect(await page.evaluate(() => window.__systemFailure.reads)).toBe(0);
+  await page.evaluate(() => { window.__systemFailure.active = false; });
+  const recovered = page.waitForResponse((r) => new URL(r.url()).pathname === systemPath && r.status() === 200);
+  const retry = page.getByRole("button", { name: "Retry loading", exact: true });
+  await retry.focus();
+  await page.keyboard.press("Enter");
+  await recovered;
+  await expect(alert).toHaveCount(0);
+  await expect(guide.getByRole("heading", { level: 3 })).toHaveCount(4);
+  expect(await page.evaluate(() => window.__systemFailure.reads)).toBe(0);
+
+  // A separate authenticated tab exercises the real HTTP error boundary,
+  // without the first tab's opaque network exception injection.
+  const httpPage = await page.context().newPage();
+  try {
+    await httpPage.route(`**${systemPath}`, (route) => route.fulfill({ status: 503, json: { detail: "SYNTHETIC-HTTP-DIAGNOSTIC-CANARY" } }));
+    await httpPage.goto("/control-center/system");
+    await expect(httpPage.getByRole("alert").filter({ hasText: "System status could not be verified" })).toContainText("System status could not be verified");
+    expect(await httpPage.evaluate(() => document.body.textContent.includes("SYNTHETIC-HTTP-DIAGNOSTIC-CANARY"))).toBe(false);
+    await httpPage.unrouteAll();
+    const healthy = httpPage.waitForResponse((r) => new URL(r.url()).pathname === systemPath && r.status() === 200);
+    await httpPage.getByRole("button", { name: "Retry loading", exact: true }).click();
+    await healthy;
+    await expect(httpPage.getByRole("alert").filter({ hasText: "System status could not be verified" })).toHaveCount(0);
+  } finally { await httpPage.close(); }
+});
+
+test("System handoff remains gated for tenant users and platform users without system permission", async ({ browser }) => {
+  for (const limitedPlatform of [false, true]) {
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      if (limitedPlatform) {
+        // Restricted identity projection is only a UI-gating negative control;
+        // it is not claimed as a server-side permission grant or denial.
+        await page.route("**/api/v1/auth/me", async (route) => {
+          const response = await route.fetch();
+          const profile = await response.json();
+          profile.platform_permissions = profile.platform_permissions.filter((p) => p !== "platform.system.read");
+          await route.fulfill({ response, json: profile });
+        });
+      }
+      await login(page, limitedPlatform ? "platform.admin@demo.prufai.local" : "golden.candidate@demo.prufai.local");
+      let systemRequests = 0;
+      page.on("request", (request) => { if (new URL(request.url()).pathname === systemPath) systemRequests += 1; });
+      await page.goto("/control-center/system");
+      await expect(page.getByRole("alert").filter({ hasText: limitedPlatform ? "Platform system permission is required" : "Access denied" })).toBeVisible();
+      await expect(page.getByRole("region", { name: "Operator handoff" })).toHaveCount(0);
+      expect(systemRequests).toBe(0);
+    } finally { await context.close(); }
+  }
+});

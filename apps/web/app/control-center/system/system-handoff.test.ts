@@ -1,0 +1,222 @@
+import { readFileSync, existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import type { PlatformSystem } from "../control-api";
+import {
+  operatorRunbooks,
+  SYSTEM_SNAPSHOT_UNAVAILABLE,
+  systemHandoffs,
+  systemSnapshotFailure,
+} from "./system-handoff";
+
+const fixture = (): PlatformSystem => ({
+  environment: "development",
+  api: { status: "responding" },
+  database: { status: "HEALTHY" },
+  redis: { health: "HEALTHY" },
+  readiness: { status: "HEALTHY", measured_at: "2026-11-29T00:00:00Z" },
+  object_storage: {
+    backend: "s3",
+    health: "HEALTHY",
+    endpoint: "REACHABLE",
+    guard_health_challenge: "PASSED",
+    canary: "VERIFIED",
+    object_write_containment: "NOT_VERIFIED",
+    provider_approval: "NOT_VERIFIED",
+  },
+  alert_delivery: "NOT_CONFIGURED",
+  operator_ownership: "NOT_APPROVED",
+  synthetic_alert_delivery: "NOT_MEASURED_IN_THIS_PROCESS",
+  workers: {
+    process_health: "NOT_VERIFIED",
+    queues: { transcription: { completed: 99 } },
+    execution_scope: {
+      transcription: "EXCLUDED",
+      writing: "EXCLUDED",
+      speaking: "EXCLUDED",
+      external_providers: "EXCLUDED",
+    },
+  },
+  ai_executor: { status: "UNCONFIGURED", description: "Test" },
+  certification: {
+    official_issuance: "DISABLED",
+    synthetic_issuance_enabled: false,
+  },
+});
+
+describe("read-only System operator handoff", () => {
+  it("keeps healthy dependency probes separate from process liveness and successful sign-in", () => {
+    const handoff = systemHandoffs(fixture())[0];
+    expect(handoff.measurement).toContain(
+      "PostgreSQL: HEALTHY; Redis: HEALTHY; readiness: HEALTHY",
+    );
+    expect(handoff.measurement).toContain(
+      "liveness 200 alone does not prove recovery",
+    );
+    expect(handoff.nextAction).toContain("approved synthetic sign-in");
+  });
+  it.each(["database", "redis", "readiness"] as const)(
+    "handles unavailable %s without authorizing repairs",
+    (key) => {
+      const value = fixture();
+      if (key === "redis") value.redis.health = "UNAVAILABLE";
+      else value[key]!.status = "UNAVAILABLE";
+      const handoff = systemHandoffs(value)[0];
+      expect(handoff.nextAction).toContain("Keep authentication fail-closed");
+      expect(handoff.escalation).toContain(
+        "do not authorize infrastructure access or restart",
+      );
+    },
+  );
+  it.each([undefined, "unexpected-status"])(
+    "does not invent missing/unsupported readiness (%s)",
+    (value) => {
+      const system = fixture();
+      system.readiness = value ? { status: value, measured_at: "" } : undefined;
+      const handoff = systemHandoffs(system)[0];
+      expect(handoff.measurement).toContain(
+        "not verified (missing or unsupported state)",
+      );
+      expect(handoff.nextAction).toContain("evidence is incomplete");
+    },
+  );
+  it("does not convert a challenge or canary into write containment or provider approval", () => {
+    const handoff = systemHandoffs(fixture()).find(
+      (item) => item.id === "storage",
+    )!;
+    expect(handoff.measurement).toContain("health-route challenge: PASSED");
+    expect(handoff.measurement).toContain("private canary: VERIFIED");
+    expect(handoff.measurement).toContain(
+      "object-write containment: NOT_VERIFIED",
+    );
+    expect(handoff.measurement).toContain("provider approval: NOT_VERIFIED");
+    expect(handoff.nextAction).toContain(
+      "separate authorized containment probe",
+    );
+    expect(handoff.escalation).toContain("Do not bypass the guard");
+  });
+  it("escalates integrity mismatch while keeping original evidence private", () => {
+    const system = fixture();
+    system.object_storage.canary = "INTEGRITY_MISMATCH";
+    const handoff = systemHandoffs(system).find(
+      (item) => item.id === "storage",
+    )!;
+    expect(handoff.nextAction).toContain("Preserve original versions");
+    expect(handoff.escalation).toContain("assigned storage/security owners");
+  });
+  it("preserves missing storage, alert and worker states without reading counts as health", () => {
+    const system = fixture();
+    delete system.object_storage.canary;
+    delete system.workers;
+    delete system.alert_delivery;
+    expect(JSON.stringify(systemHandoffs(system))).toContain(
+      "not verified (missing or unsupported state)",
+    );
+    expect(
+      systemHandoffs(system).find((item) => item.id === "workers")!.measurement,
+    ).toContain("Persisted queue counts do not prove a running worker");
+  });
+  it("distinguishes TEST_ONLY receipts, unapproved responders and excluded workers", () => {
+    const result = systemHandoffs(fixture());
+    const alerts = result.find((item) => item.id === "alerts")!;
+    expect(alerts.measurement).toContain("NOT_CONFIGURED");
+    expect(alerts.measurement).toContain("NOT_APPROVED");
+    expect(alerts.measurement).toContain("TEST_ONLY, not live paging");
+    expect(alerts.escalation).toContain(
+      "Do not assume someone has been notified",
+    );
+    const workers = result.find((item) => item.id === "workers")!;
+    expect(workers.measurement).toContain("transcription: EXCLUDED");
+    expect(workers.nextAction).toContain(
+      "keep V1-excluded workers and providers disabled",
+    );
+  });
+  it("never turns unrestricted scope into permission or an unsupported heartbeat into health", () => {
+    const system = fixture();
+    system.workers!.execution_scope!.writing = "NOT_RESTRICTED_BY_V1";
+    system.workers!.process_health = "HEALTHY";
+    const handoff = systemHandoffs(system).find(
+      (item) => item.id === "workers",
+    )!;
+    expect(handoff.measurement).toContain(
+      "Worker process health: not verified",
+    );
+    expect(handoff.measurement).toContain(
+      "NOT_RESTRICTED_BY_V1 is not execution authorization",
+    );
+  });
+  it("shows only fixed safe retry guidance for an unavailable snapshot", () => {
+    const result = systemHandoffs(null);
+    expect(result).toHaveLength(1);
+    expect(result[0].measurement).toContain("No verified snapshot");
+    expect(result[0].nextAction).toContain("Use Retry");
+    expect(result[0].escalation).toContain("Never share credentials");
+  });
+  it("excludes synthetic secret and arbitrary API fields from guidance and destinations", () => {
+    const canary = "SYNTHETIC-PRIVATE-CANARY";
+    const system = JSON.parse(
+      JSON.stringify(fixture()).replaceAll(
+        /HEALTHY|VERIFIED|NOT_APPROVED|NOT_CONFIGURED|EXCLUDED/g,
+        canary,
+      ),
+    );
+    system.database.failure_category = canary;
+    system.runbook = `https://example.invalid/${canary}`;
+    system.workers.queues = { [canary]: { [canary]: 1 } };
+    system.workers.execution_scope[canary] = canary;
+    const output = JSON.stringify(systemHandoffs(system));
+    expect(output.includes(canary)).toBe(false);
+    expect(output.includes("example.invalid")).toBe(false);
+  });
+  it("never examines opaque thrown values or exposes synthetic signing material", () => {
+    let reads = 0;
+    const canary = "SYNTHETIC-EXCEPTION-CANARY";
+    const error = new Error(canary);
+    Object.defineProperty(error, "message", {
+      get() {
+        reads += 1;
+        return canary;
+      },
+    });
+    for (const cause of [
+      error,
+      canary,
+      null,
+      new Proxy(
+        {},
+        {
+          get() {
+            throw new Error("Do not inspect");
+          },
+        },
+      ),
+    ]) {
+      expect(systemSnapshotFailure(cause)).toBe(SYSTEM_SNAPSHOT_UNAVAILABLE);
+    }
+    expect(reads).toBe(0);
+    expect(SYSTEM_SNAPSHOT_UNAVAILABLE.includes(canary)).toBe(false);
+    // Unsafe control remains in memory: prove that the getter detector works.
+    void error.message;
+    expect(reads).toBe(1);
+  });
+  it("pins every trusted link to an existing repository document and heading", () => {
+    for (const href of Object.values(operatorRunbooks)) {
+      const url = new URL(href);
+      expect(url.origin).toBe("https://github.com");
+      const prefix =
+        "/moaltamimi-unbiasedtalent/PrufAI/blob/abdf5deee05c637100c8500fb32398e963d88726/";
+      expect(url.pathname.startsWith(prefix)).toBe(true);
+      const path = fileURLToPath(
+        new URL(
+          `../../../../../${url.pathname.slice(prefix.length)}`,
+          import.meta.url,
+        ),
+      );
+      expect(existsSync(path)).toBe(true);
+      if (url.hash)
+        expect(readFileSync(path, "utf8").toLowerCase()).toContain(
+          `## ${url.hash.slice(1).replaceAll("-", " ")}`,
+        );
+    }
+  });
+});

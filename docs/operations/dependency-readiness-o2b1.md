@@ -108,3 +108,11 @@ labelled `org.prufai.browser-disposable=<database name>`. Use the same pinned
 image as CI and an isolated Docker environment. The journey restarts the database
 in its cleanup path. The supply-chain rehearsal independently tests disposable
 PostgreSQL, Redis and guarded MinIO failure and recovery.
+
+### System operator handoff (D-02B)
+
+Authorized users of `/control-center/system` can read concise measurement, next-action and escalation boundaries beside the existing snapshot. Links use the reviewed `abdf5deee05c637100c8500fb32398e963d88726` runbook revision; re-review these fixed references when procedures change. The handoff reuses the System GET and introduces no operational actions. It does not fetch private rehearsal artifacts: obtain the exact-revision report through approved read-only evidence access using the existing incident instructions.
+
+An unavailable snapshot offers an explicit retry and fixed safe guidance; arbitrary exception messages are not displayed. A PostgreSQL outage may also prevent authentication and access to this page. Use the existing authorized outage runbook separately in that case. Healthy liveness, guard health challenges, canary integrity, write containment and provider approval remain distinct. Queue counts do not establish worker liveness; `NOT_RESTRICTED_BY_V1` does not grant execution authority.
+
+Automated synthetic guidance and keyboard tests do not establish human understanding, responder appointment, live paging or deployment readiness. H10 and all formal security/review gates remain OPEN; E03A remains BLOCKED, production readiness NO, and pilot launch NOT AUTHORIZED.

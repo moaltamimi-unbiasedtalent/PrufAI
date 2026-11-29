@@ -5,6 +5,8 @@ import { useAuth } from "../../../lib/auth";
 import { controlApi, type PlatformSystem } from "../control-api";
 import { ErrorNotice } from "../metadata";
 import css from "../control-center.module.css";
+import { systemSnapshotFailure } from "./system-handoff";
+import { SystemHandoff } from "./system-handoff-view";
 
 export default function SystemPage() {
   const { user } = useAuth();
@@ -25,12 +27,7 @@ export default function SystemPage() {
         if (!cancelled) setSystem(value);
       })
       .catch((cause: unknown) => {
-        if (!cancelled)
-          setError(
-            cause instanceof Error
-              ? cause.message
-              : "System status is unavailable.",
-          );
+        if (!cancelled) setError(systemSnapshotFailure(cause));
       });
     return () => {
       cancelled = true;
@@ -217,6 +214,7 @@ export default function SystemPage() {
           </p>
         </>
       )}
+      {allowed && <SystemHandoff system={system} />}
     </>
   );
 }

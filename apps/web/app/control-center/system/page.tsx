@@ -5,32 +5,41 @@ import { useAuth } from "../../../lib/auth";
 import { controlApi, type PlatformSystem } from "../control-api";
 import { ErrorNotice } from "../metadata";
 import css from "../control-center.module.css";
+import {
+  readinessMeasurementTime,
+  systemSnapshotFailure,
+} from "./system-handoff";
+import { SystemHandoff } from "./system-handoff-view";
+
+type Snapshot =
+  | { status: "LOADING" }
+  | { status: "READY"; system: PlatformSystem }
+  | { status: "ERROR"; message: string };
 
 export default function SystemPage() {
   const { user } = useAuth();
-  const [system, setSystem] = useState<PlatformSystem | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [snapshot, setSnapshot] = useState<Snapshot>({ status: "LOADING" });
+  const system = snapshot.status === "READY" ? snapshot.system : null;
+  const measuredAt = readinessMeasurementTime(system?.readiness?.measured_at);
   const [reload, setReload] = useState(0);
   const allowed = Boolean(
     user?.platform_permissions.includes("platform.system.read"),
   );
   useEffect(() => {
     let cancelled = false;
-    setSystem(null);
-    setError(null);
+    setSnapshot({ status: "LOADING" });
     if (!allowed) return;
     void controlApi
       .system()
       .then((value) => {
-        if (!cancelled) setSystem(value);
+        if (!cancelled) setSnapshot({ status: "READY", system: value });
       })
       .catch((cause: unknown) => {
         if (!cancelled)
-          setError(
-            cause instanceof Error
-              ? cause.message
-              : "System status is unavailable.",
-          );
+          setSnapshot({
+            status: "ERROR",
+            message: systemSnapshotFailure(cause),
+          });
       });
     return () => {
       cancelled = true;
@@ -49,10 +58,13 @@ export default function SystemPage() {
         <p className={css.error} role="alert">
           Platform system permission is required.
         </p>
-      ) : error ? (
+      ) : snapshot.status === "ERROR" ? (
         <ErrorNotice
-          message={error}
-          retry={() => setReload((value) => value + 1)}
+          message={snapshot.message}
+          retry={() => {
+            setSnapshot({ status: "LOADING" });
+            setReload((value) => value + 1);
+          }}
         />
       ) : !system ? (
         <p role="status">Loading system status…</p>
@@ -69,17 +81,18 @@ export default function SystemPage() {
               <dd>{system.readiness?.status ?? "NOT_VERIFIED"}</dd>
               <dt>Last readiness measurement (UTC)</dt>
               <dd>
-                {system.readiness ? (
-                  <time dateTime={system.readiness.measured_at}>
-                    {new Date(system.readiness.measured_at).toISOString()}
-                  </time>
+                {measuredAt ? (
+                  <time dateTime={measuredAt}>{measuredAt}</time>
                 ) : (
                   "NOT_VERIFIED"
                 )}
               </dd>
               <dt>Database</dt>
               <dd>
-                {[system.database.status, system.database.failure_category]
+                {[
+                  system.database?.status ?? "NOT_VERIFIED",
+                  system.database?.failure_category,
+                ]
                   .filter(Boolean)
                   .join(" — ")}
               </dd>
@@ -113,7 +126,10 @@ export default function SystemPage() {
               </dd>
               <dt>Redis health</dt>
               <dd>
-                {[system.redis.health, system.redis.failure_category]
+                {[
+                  system.redis?.health ?? "NOT_VERIFIED",
+                  system.redis?.failure_category,
+                ]
                   .filter(Boolean)
                   .join(" — ")}
               </dd>
@@ -216,6 +232,9 @@ export default function SystemPage() {
             connected execution path to demonstrate here.
           </p>
         </>
+      )}
+      {allowed && snapshot.status !== "LOADING" && (
+        <SystemHandoff system={system} />
       )}
     </>
   );

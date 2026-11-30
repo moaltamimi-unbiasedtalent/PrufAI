@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import type { PlatformSystem } from "../control-api";
 import {
   operatorRunbooks,
+  readinessMeasurementTime,
   SYSTEM_SNAPSHOT_UNAVAILABLE,
   systemHandoffs,
   systemSnapshotFailure,
@@ -48,6 +49,103 @@ const fixture = (): PlatformSystem => ({
 });
 
 describe("read-only System operator handoff", () => {
+  it.each([
+    { name: "absent", value: undefined },
+    { name: "null", value: null },
+    { name: "numeric", value: 0 },
+    { name: "empty", value: "" },
+    { name: "malformed", value: "not-an-iso-time" },
+    { name: "date only", value: "2026-11-30" },
+    { name: "unqualified local time", value: "2026-11-30T12:00:00" },
+    { name: "invalid month", value: "2026-13-01T00:00:00Z" },
+    { name: "zero day", value: "2026-11-00T00:00:00Z" },
+    { name: "impossible calendar day", value: "2026-02-30T00:00:00Z" },
+    { name: "non-leap February", value: "2026-02-29T00:00:00Z" },
+    { name: "invalid hour", value: "2026-11-30T24:00:00Z" },
+    { name: "invalid minute", value: "2026-11-30T00:60:00Z" },
+    { name: "invalid second", value: "2026-11-30T00:00:60Z" },
+    { name: "invalid offset", value: "2026-11-30T00:00:00+99:00" },
+  ])("does not invent a timestamp for $name", ({ value }) => {
+    expect(readinessMeasurementTime(value)).toBeNull();
+  });
+  it.each([
+    ["2026-11-30T12:34:56Z", "2026-11-30T12:34:56.000Z"],
+    ["2026-11-30T12:34:56.123456+01:00", "2026-11-30T11:34:56.123Z"],
+    ["2026-01-01T00:30:00+01:00", "2025-12-31T23:30:00.000Z"],
+    ["2024-02-29T00:00:00Z", "2024-02-29T00:00:00.000Z"],
+  ])("normalizes valid ISO measurement %s", (input, expected) => {
+    expect(readinessMeasurementTime(input)).toBe(expected);
+  });
+  it("does not coerce opaque timestamp values or access their getters", () => {
+    let reads = 0;
+    const value = {
+      toString() {
+        reads += 1;
+        return "SYNTHETIC-PRIVATE-TIME";
+      },
+    };
+    expect(readinessMeasurementTime(value)).toBeNull();
+    expect(
+      readinessMeasurementTime(
+        new Proxy(
+          {},
+          {
+            get() {
+              throw new Error("Do not inspect");
+            },
+          },
+        ),
+      ),
+    ).toBeNull();
+    expect(reads).toBe(0);
+  });
+  it.each(["PostgreSQL", "Redis", "dependency readiness"])(
+    "prioritizes a known %s outage while preserving other unknown signals",
+    (known) => {
+      const system = fixture();
+      if (known === "PostgreSQL") {
+        system.database.status = "UNAVAILABLE";
+        system.redis.health = "UNSUPPORTED";
+        system.readiness = undefined;
+      }
+      if (known === "Redis") {
+        system.redis.health = "UNAVAILABLE";
+        system.database.status = "UNSUPPORTED";
+        system.readiness = undefined;
+      }
+      if (known === "dependency readiness") {
+        system.readiness!.status = "UNAVAILABLE";
+        system.database.status = "UNSUPPORTED";
+        system.redis.health = "UNSUPPORTED";
+      }
+      const guidance = systemHandoffs(system)[0];
+      expect(guidance.nextAction).toContain(
+        `Observed unavailable signals: ${known}.`,
+      );
+      expect(guidance.nextAction).toContain("Keep authentication fail-closed");
+      expect(guidance.nextAction).toContain(
+        "Other missing or unsupported measurements remain unverified",
+      );
+      expect(guidance.measurement).toContain(
+        "not verified (missing or unsupported state)",
+      );
+      expect(guidance.escalation).toContain(
+        "do not authorize infrastructure access or restart",
+      );
+    },
+  );
+  it("retains every known failed dependency instead of clearing it with missing readiness", () => {
+    const system = fixture();
+    system.database.status = "UNAVAILABLE";
+    system.redis.health = "UNAVAILABLE";
+    system.readiness = undefined;
+    const guidance = systemHandoffs(system)[0];
+    expect(guidance.nextAction).toContain(
+      "Observed unavailable signals: PostgreSQL, Redis.",
+    );
+    expect(guidance.measurement).toContain("readiness: not verified");
+  });
+
   it("keeps healthy dependency probes separate from process liveness and successful sign-in", () => {
     const handoff = systemHandoffs(fixture())[0];
     expect(handoff.measurement).toContain(

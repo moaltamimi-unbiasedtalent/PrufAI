@@ -119,3 +119,113 @@ test("System handoff remains gated for tenant users and platform users without s
     } finally { await context.close(); }
   }
 });
+
+async function loadedSystem(page) {
+  await login(page, "platform.admin@demo.prufai.local");
+  const response = page.waitForResponse((r) => new URL(r.url()).pathname === systemPath && r.status() === 200);
+  await page.goto("/control-center/system");
+  const system = await (await response).json();
+  await expect(page.getByRole("heading", { name: "Service status", exact: true })).toBeVisible();
+  return system;
+}
+
+function watchOperationalRequests(page) {
+  const mutations = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/api/v1/") && request.method() !== "GET" && !(request.method() === "POST" && path === "/api/v1/auth/refresh")) mutations.push([request.method(), path]);
+  });
+  return mutations;
+}
+
+test("System loading and held retry never claim an unavailable snapshot before failure", async ({ page }) => {
+  const system = await loadedSystem(page);
+  const mutations = watchOperationalRequests(page);
+  let releaseInitial;
+  const initialGate = new Promise((resolve) => { releaseInitial = resolve; });
+  await page.route(`**${systemPath}`, async (route) => { await initialGate; await route.fulfill({ status: 200, json: system }); });
+  try {
+    const request = page.waitForRequest((r) => new URL(r.url()).pathname === systemPath, { timeout: 15_000 });
+    await page.reload();await request;
+    await expect(page.getByRole("status").filter({ hasText: "Loading system status" })).toBeVisible();
+    await expect(page.getByRole("region", { name: "Operator handoff", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "System snapshot unavailable", exact: true })).toHaveCount(0);
+  } finally { releaseInitial(); }
+  await expect(page.getByRole("heading", { name: "Service status", exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Operator handoff", exact: true }).getByRole("heading", { level: 3 })).toHaveCount(4);
+  await page.unrouteAll();
+
+  let attempts = 0;let releaseRetry;
+  const retryGate = new Promise((resolve) => { releaseRetry = resolve; });
+  await page.route(`**${systemPath}`, async (route) => {
+    attempts += 1;
+    if (attempts === 1) { await route.fulfill({ status: 503, json: { detail: "SYNTHETIC-PRIVATE-OUTAGE" } });return; }
+    await retryGate;await route.fulfill({ status: 200, json: system });
+  });
+  try {
+    await page.reload();
+    const alert = page.getByRole("alert").filter({ hasText: "System status could not be verified" });
+    await expect(alert).toBeVisible();
+    await expect(page.getByRole("heading", { name: "System snapshot unavailable", exact: true })).toBeVisible();
+    const retry = page.getByRole("button", { name: "Retry loading", exact: true });
+    await retry.focus();
+    const request = page.waitForRequest((r) => new URL(r.url()).pathname === systemPath, { timeout: 15_000 });
+    await page.keyboard.press("Enter");await request;
+    await expect(page.getByRole("status").filter({ hasText: "Loading system status" })).toBeVisible();
+    await expect(alert).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "Operator handoff", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "System snapshot unavailable", exact: true })).toHaveCount(0);
+    expect(attempts).toBe(2);
+  } finally { releaseRetry(); }
+  await expect(page.getByRole("heading", { name: "Service status", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "System snapshot unavailable", exact: true })).toHaveCount(0);
+  expect(mutations).toEqual([]);
+});
+
+test("System readiness timestamps stay unknown when invalid and preserve valid ISO measurements", async ({ page }) => {
+  const system = await loadedSystem(page);const mutations = watchOperationalRequests(page);let errors = 0;
+  page.on("pageerror", () => { errors += 1; });
+  const variants = [
+    { value: "not-an-iso-time" }, { absent: true }, { value: null }, { value: 0 },
+    { value: "2026-02-30T00:00:00Z" },
+    { value: "2026-11-30T12:34:56Z", expected: "2026-11-30T12:34:56.000Z" },
+    { value: "2026-11-30T12:34:56.123456+01:00", expected: "2026-11-30T11:34:56.123Z" },
+  ];
+  for (const variant of variants) {
+    const body = structuredClone(system);
+    if (variant.absent) delete body.readiness.measured_at;else body.readiness.measured_at = variant.value;
+    await page.route(`**${systemPath}`, (route) => route.fulfill({ status: 200, json: body }));
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Service status", exact: true })).toBeVisible();
+    const measurement = page.getByText("Last readiness measurement (UTC)", { exact: true }).locator("xpath=following-sibling::dd[1]");
+    await expect(measurement).toHaveText(variant.expected || "NOT_VERIFIED");
+    if (variant.expected) await expect(measurement.locator("time")).toHaveAttribute("datetime", variant.expected);
+    else await expect(measurement.locator("time")).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "Operator handoff", exact: true }).getByRole("heading", { level: 3 })).toHaveCount(4);
+    expect(errors).toBe(0);
+    await page.unrouteAll();
+  }
+  expect(mutations).toEqual([]);
+});
+
+test("System partial snapshots prioritize observed dependency outages over missing evidence", async ({ page }) => {
+  const system = await loadedSystem(page);const mutations = watchOperationalRequests(page);
+  for (const known of ["PostgreSQL", "Redis", "dependency readiness", "PostgreSQL, Redis"]) {
+    const body = structuredClone(system);
+    if (known === "PostgreSQL") { body.database.status = "UNAVAILABLE";delete body.redis;delete body.readiness; }
+    if (known === "Redis") { body.redis.health = "UNAVAILABLE";delete body.database;delete body.readiness; }
+    if (known === "dependency readiness") { body.readiness.status = "UNAVAILABLE";delete body.database;delete body.redis; }
+    if (known === "PostgreSQL, Redis") { body.database.status = "UNAVAILABLE";body.redis.health = "UNAVAILABLE";delete body.readiness; }
+    await page.route(`**${systemPath}`, (route) => route.fulfill({ status: 200, json: body }));
+    await page.reload();
+    const article = page.getByRole("article", { name: "Dependency recovery", exact: true });
+    await expect(article).toBeVisible();
+    await expect(article.locator("dd").nth(0)).toContainText("not verified (missing or unsupported state)");
+    await expect(article.locator("dd").nth(1)).toContainText(`Observed unavailable signals: ${known}.`);
+    await expect(article.locator("dd").nth(1)).toContainText("Keep authentication fail-closed");
+    await expect(article.locator("dd").nth(1)).toContainText("Other missing or unsupported measurements remain unverified");
+    await expect(article.locator("dd").nth(2)).toContainText("do not authorize infrastructure access or restart");
+    await page.unrouteAll();
+  }
+  expect(mutations).toEqual([]);
+});

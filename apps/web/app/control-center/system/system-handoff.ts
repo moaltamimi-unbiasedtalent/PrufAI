@@ -18,6 +18,34 @@ export function systemSnapshotFailure(cause: unknown): string {
   return SYSTEM_SNAPSHOT_UNAVAILABLE;
 }
 
+// Accept only an explicit ISO timestamp with a real calendar date. Never
+// coerce missing/numeric/object values into an invented readiness measurement.
+export function readinessMeasurementTime(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 64) return null;
+  const parts =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.exec(
+      value,
+    );
+  if (!parts) return null;
+  const [year, month, day, hour, minute, second] = parts
+    .slice(1, 7)
+    .map(Number);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > days[month - 1] ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  )
+    return null;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
 export type OperatorHandoff = {
   id: string;
   title: string;
@@ -59,10 +87,11 @@ export function systemHandoffs(
     "NOT_CONFIGURED",
   ]);
   const readiness = state(system.readiness?.status, ["HEALTHY", "UNAVAILABLE"]);
-  const dependencyUnavailable =
-    database === "UNAVAILABLE" ||
-    redis === "UNAVAILABLE" ||
-    readiness === "UNAVAILABLE";
+  const unavailableSignals = [
+    ...(database === "UNAVAILABLE" ? ["PostgreSQL"] : []),
+    ...(redis === "UNAVAILABLE" ? ["Redis"] : []),
+    ...(readiness === "UNAVAILABLE" ? ["dependency readiness"] : []),
+  ];
   const storage = system.object_storage;
   const integrityFailure = storage?.canary === "INTEGRITY_MISMATCH";
   const scopes = ["transcription", "writing", "speaking", "external_providers"]
@@ -77,11 +106,12 @@ export function systemHandoffs(
       id: "dependencies",
       title: "Dependency recovery",
       measurement: `Snapshot PostgreSQL: ${database}; Redis: ${redis}; readiness: ${readiness}. /health measures process liveness; /ready measures required dependencies. A liveness 200 alone does not prove recovery.`,
-      nextAction: [database, redis, readiness].includes(unknown)
-        ? "Dependency evidence is incomplete. Verify the approved target and obtain a current authorized snapshot; do not infer availability or recovery from missing data."
-        : dependencyUnavailable
-          ? "Verify the exact approved target and follow the existing database/auth dependency outage runbook. Keep authentication fail-closed; resume only after authorized dependency and protected-request checks succeed."
-          : "Check the snapshot measurement time. Healthy dependency probes do not prove a successful user session; for a persistent report use an approved synthetic sign-in and the existing support handoff.",
+      nextAction:
+        unavailableSignals.length > 0
+          ? `Observed unavailable signals: ${unavailableSignals.join(", ")}. Verify the exact approved target and follow the existing database/auth dependency outage runbook. Keep authentication fail-closed; resume only after authorized dependency and protected-request checks succeed. Other missing or unsupported measurements remain unverified and do not clear this outage.`
+          : [database, redis, readiness].includes(unknown)
+            ? "Dependency evidence is incomplete. Verify the approved target and obtain a current authorized snapshot; do not infer availability or recovery from missing data."
+            : "Check the snapshot measurement time. Healthy dependency probes do not prove a successful user session; for a persistent report use an approved synthetic sign-in and the existing support handoff.",
       escalation:
         "Only an actually appointed platform/identity operator may investigate within assigned scope. User reports and this guidance do not authorize infrastructure access or restart. Preserve minimal private evidence; never request a user's credentials.",
       runbook: operatorRunbooks.recovery,

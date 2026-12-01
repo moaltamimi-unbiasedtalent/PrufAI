@@ -562,8 +562,8 @@ jobs:
           OBJECT_STORAGE_SECURE: "0"
       - name: LiD S3 draft and synthetic practice (required PostgreSQL and real MinIO)
         run: |
-          python -m pytest tests/test_lid_governance_postgresql_minio_integration.py tests/test_lid_practice_postgresql_minio_integration.py -v --junitxml="$RUNNER_TEMP/standards-s3-required.xml"
-          python ../../scripts/check-required-evaluation-junit.py "$RUNNER_TEMP/standards-s3-required.xml" test_lid_governance_postgresql_minio_integration test_lid_practice_postgresql_minio_integration
+          python -m pytest tests/test_lid_governance_postgresql_minio_integration.py tests/test_lid_practice_postgresql_minio_integration.py tests/test_pilot_scope_postgresql_minio_integration.py -v --junitxml="$RUNNER_TEMP/standards-s3-required.xml"
+          python ../../scripts/check-required-evaluation-junit.py "$RUNNER_TEMP/standards-s3-required.xml" test_lid_governance_postgresql_minio_integration test_lid_practice_postgresql_minio_integration test_pilot_scope_postgresql_minio_integration
         working-directory: services/api
         env:
           CI: true

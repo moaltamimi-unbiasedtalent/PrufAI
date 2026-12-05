@@ -106,6 +106,22 @@ explicit UTC snapshot time makes output repeatable; it is not a live availabilit
 claim. Refresh metadata and capture a new snapshot to reassess access. Artifacts
 in the current workflow have 30-day retention and can disappear sooner.
 
+A retained container archive from a non-successful or incomplete workflow can
+legitimately have a `NOT_VERIFIED` scan summary and no E06A files because the
+rehearsal was never reached. After the same source, workflow metadata, archive
+SHA-256 and safe ZIP checks, the index reports that archive as locally available
+with its checked digest, while E06A remains **NOT VERIFIED**. This exception
+requires all three canonical E06A members to be absent: the release manifest,
+rehearsal JSON and manifest checksum receipt. One or two members are inconsistent
+evidence and are rejected. A successful workflow, or a `COMPLETED` scan summary,
+cannot use this exception. If all E06A members exist, their full source,
+configuration, migration, run/attempt and checksum validation remains required.
+
+Retained bytes do not establish that the current attempt executed, that a queued
+run finished, or that GitHub authenticated the staged records. Preserve actual
+attempt/job execution and acquisition custody separately. No evidence schema,
+verification state or approval authority is added by this compatibility rule.
+
 The parser derives expected report signatures and a single migration head from
 the exact Git revision, without executing migration code or opening a database.
 It checks actual report lines, refuses duplicates/conflicts, keeps incomplete

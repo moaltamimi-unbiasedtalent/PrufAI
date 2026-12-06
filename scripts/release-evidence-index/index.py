@@ -566,7 +566,7 @@ def workflow(bundle, slot, kind, revision, run_id):
     return result
 
 
-def zip_members(archive, selected):
+def zip_members(archive, selected, *, allow_absent=False):
     try:
         with zipfile.ZipFile(io.BytesIO(archive)) as z:
             names = z.namelist()
@@ -578,6 +578,9 @@ def zip_members(archive, selected):
                     "UNSAFE_ARCHIVE",
                 )
                 need(not stat.S_ISLNK(entry.external_attr >> 16), "UNSAFE_ARCHIVE")
+            # Absence is atomic; a partially present set still fails below.
+            if allow_absent and not any(name in names for name in selected):
+                return {}
             result = {}
             for name in selected:
                 need(z.getinfo(name).file_size <= LIMIT, "INPUT_TOO_LARGE")
@@ -596,7 +599,7 @@ def zip_members(archive, selected):
         raise EvidenceError("INVALID_RELEASE_ARCHIVE") from None
 
 
-def release_files(archive, identity, run_id, attempt, migration):
+def release_files(archive, identity, run_id, attempt, migration, *, allow_absent=False):
     files = zip_members(
         archive,
         (
@@ -604,7 +607,10 @@ def release_files(archive, identity, run_id, attempt, migration):
             "v1-e06a-rehearsal.json",
             "v1-e06a-release-manifest.sha256",
         ),
+        allow_absent=allow_absent,
     )
+    if not files:
+        return {"verification": "NOT VERIFIED"}
     manifest_bytes, proof_bytes = (
         files["v1-e06a-release-manifest.json"],
         files["v1-e06a-rehearsal.json"],
@@ -759,7 +765,15 @@ def artifacts(bundle, slot, identity, run, as_of, migration):
                     )
                     if kind == "containers":
                         release = release_files(
-                            data, identity, run["run_id"], run["attempt"], migration
+                            data,
+                            identity,
+                            run["run_id"],
+                            run["attempt"],
+                            migration,
+                            allow_absent=(
+                                run["reported_conclusion"] != "success"
+                                and summary["status"] == "NOT_VERIFIED"
+                            ),
                         )
         else:
             row["reason"] = "METADATA_MISSING"
@@ -991,6 +1005,18 @@ def markdown(index):
                 lines += ["", f"{item['kind']} recorded expiry: `{item['expires_at']}`."]
         release = revision["release"]
         lines += ["", f"E06A manifest/rehearsal verification: **{release['verification']}**."]
+        if release["verification"] == "NOT VERIFIED" and any(
+            item["kind"] == "containers"
+            and item["availability"] == "LOCAL_AVAILABLE"
+            and item.get("reported_scan_evidence") == "NOT_VERIFIED"
+            for item in revision["artifacts"]
+        ):
+            lines += [
+                "",
+                "This retained partial archive has no E06A record. Its local checksum "
+                "does not establish current-attempt execution, authenticated GitHub "
+                "provenance or release approval.",
+            ]
         if "manifest_sha256" in release:
             lines += [
                 "",

@@ -301,6 +301,175 @@ def change_manifest(files, function, checksum=True):
         ).encode()
 
 
+E06A_MEMBERS = (
+    "v1-e06a-release-manifest.json",
+    "v1-e06a-rehearsal.json",
+    "v1-e06a-release-manifest.sha256",
+)
+
+
+def partial_container(evidence, slot="head", status="completed", conclusion="failure", present=()):
+    mutate(
+        evidence,
+        f"{slot}-supply-chain-run.json",
+        lambda d: d.update(status=status, conclusion=conclusion),
+    )
+    mutate(
+        evidence,
+        f"{slot}-supply-chain-jobs.json",
+        lambda d: [j.update(status=status, conclusion=conclusion) for j in d["jobs"]],
+    )
+
+    def alter(files):
+        summary = json.loads(files["summary.json"])
+        summary["status"] = "NOT_VERIFIED"
+        files["summary.json"] = index.canonical(summary)
+        for name in E06A_MEMBERS:
+            if name not in present:
+                files.pop(name)
+
+    archive_mutation(evidence, slot, alter)
+
+
+@pytest.mark.parametrize("slot", index.SLOTS)
+@pytest.mark.parametrize(
+    "status,conclusion",
+    [
+        ("completed", "failure"),
+        ("completed", "cancelled"),
+        ("completed", "timed_out"),
+        ("queued", None),
+        ("in_progress", None),
+    ],
+)
+def test_retained_partial_container_is_not_release_or_execution_proof(
+    evidence, slot, status, conclusion
+):
+    partial_container(evidence, slot, status, conclusion)
+    root, _ = evidence
+    value = generate(evidence)
+    revision = value["revisions"][index.SLOTS.index(slot)]
+    artifact = revision["artifacts"][0]
+    assert artifact["availability"] == "LOCAL_AVAILABLE"
+    assert artifact["verification"] == "LOCAL_CHECKSUM_MATCHED"
+    assert artifact["sha256"] == index.sha((root / f"{slot}-containers.zip").read_bytes())
+    assert artifact["reported_scan_evidence"] == "NOT_VERIFIED"
+    assert artifact["remote_live_availability"] == "NOT VERIFIED"
+    assert revision["release"] == {"verification": "NOT VERIFIED"}
+    assert revision["workflows"][1]["status"] == status
+    assert revision["workflows"][1]["reported_conclusion"] == conclusion
+    assert value["github_authenticity"] == value["security_acceptance"] == "NOT VERIFIED"
+    assert value["decisions"]["H10"] == "OPEN" and value["decisions"]["E03A"] == "BLOCKED"
+    assert value["production_readiness"] == "NO" and value["pilot_launch"] == "NOT AUTHORIZED"
+    assert b"does not establish current-attempt execution" in index.markdown(value)
+
+
+@pytest.mark.parametrize(
+    "present",
+    [(name,) for name in E06A_MEMBERS]
+    + [tuple(name for name in E06A_MEMBERS if name != absent) for absent in E06A_MEMBERS],
+)
+def test_partial_e06a_member_sets_are_rejected(evidence, present):
+    partial_container(evidence, present=present)
+    with pytest.raises(index.EvidenceError):
+        generate(evidence)
+
+
+@pytest.mark.parametrize(
+    "successful,summary", [(True, "COMPLETED"), (True, "NOT_VERIFIED"), (False, "COMPLETED")]
+)
+def test_absent_e06a_requires_both_non_success_and_partial_scan(evidence, successful, summary):
+    partial_container(evidence, conclusion="success" if successful else "failure")
+    archive_mutation(
+        evidence,
+        "head",
+        lambda files: files.update(
+            {
+                "summary.json": index.canonical(
+                    {**json.loads(files["summary.json"]), "status": summary}
+                )
+            }
+        ),
+    )
+    with pytest.raises(index.EvidenceError):
+        generate(evidence)
+
+
+@pytest.mark.parametrize(
+    "data", [b'{"status":', b'{"status":"NOT_VERIFIED","status":"COMPLETED"}', b"\xff"]
+)
+def test_partial_archive_malformed_summary_is_rejected(evidence, data):
+    partial_container(evidence)
+    archive_mutation(evidence, "head", lambda files: files.update({"summary.json": data}))
+    with pytest.raises(index.EvidenceError):
+        generate(evidence)
+
+
+def test_complete_e06a_still_validates_under_partial_scan(evidence):
+    partial_container(evidence, present=E06A_MEMBERS)
+    assert (
+        generate(evidence)["revisions"][0]["release"]["verification"] == "LOCAL_CHECKSUMS_MATCHED"
+    )
+
+
+def test_partial_archive_is_deterministic_private_and_read_only(evidence, tmp_path):
+    root, source = evidence
+    partial_container(evidence)
+    canary = secrets.token_urlsafe(32)
+    archive_mutation(
+        evidence,
+        "head",
+        lambda files: files.update(
+            {
+                "summary.json": index.canonical(
+                    {
+                        **json.loads(files["summary.json"]),
+                        "candidate_name": canary,
+                        "credentials": canary,
+                    }
+                )
+            }
+        ),
+    )
+    before = {p.name: index.sha(p.read_bytes()) for p in root.iterdir()}
+    objects = {
+        str(p.relative_to(source)): index.sha(p.read_bytes())
+        for p in (source / ".git/objects").rglob("*")
+        if p.is_file()
+    }
+    first = generate(evidence)
+    assert before == {p.name: index.sha(p.read_bytes()) for p in root.iterdir()}
+    for name in ["head-artifacts.json", "head-supply-chain-run.json"]:
+        data = get(root, name)
+        if "artifacts" in data:
+            data["artifacts"].reverse()
+        put(root, name, json.dumps(dict(reversed(list(data.items())))).encode())
+    reordered = {p.name: index.sha(p.read_bytes()) for p in root.iterdir()}
+    second = generate(evidence)
+    assert index.canonical(first) == index.canonical(second)
+    assert index.markdown(first) == index.markdown(second)
+    assert reordered == {p.name: index.sha(p.read_bytes()) for p in root.iterdir()}
+    assert objects == {
+        str(p.relative_to(source)): index.sha(p.read_bytes())
+        for p in (source / ".git/objects").rglob("*")
+        if p.is_file()
+    }
+    assert git(source, "status", "--porcelain") == ""
+    if canary.encode() in index.canonical(second) + index.markdown(second):
+        raise AssertionError("partial archive exposed private fixture data")
+    assert all(
+        v == "OPEN"
+        for k, v in second["decisions"].items()
+        if k not in {"E03A", "E05-historical-timeout"}
+    )
+    index.publish(tmp_path / "partial-output", root, source, second)
+    for line in (
+        (tmp_path / "partial-output/release-evidence-index.sha256").read_text().splitlines()
+    ):
+        digest, name = line.split()
+        assert index.sha((tmp_path / "partial-output" / name).read_bytes()) == digest
+
+
 def test_valid_deterministic_redacted_projection_does_not_modify_inputs(evidence, tmp_path):
     bundle, source = evidence
     before = {p.name: index.sha(p.read_bytes()) for p in bundle.iterdir()}
@@ -416,7 +585,10 @@ def test_job_identity_and_success_consistency(evidence, case):
 
 
 @pytest.mark.parametrize("case", ["missing", "expired_flag", "expired_date", "missing_metadata"])
-def test_missing_and_expired_artifacts_never_pass(evidence, case):
+@pytest.mark.parametrize("partial", [False, True])
+def test_missing_and_expired_artifacts_never_pass(evidence, case, partial):
+    if partial:
+        partial_container(evidence)
     root, _ = evidence
     if case == "missing":
         (root / "head-containers.zip").unlink()
@@ -439,7 +611,10 @@ def test_missing_and_expired_artifacts_never_pass(evidence, case):
 
 
 @pytest.mark.parametrize("case", ["digest", "name", "run", "duplicate", "checksum"])
-def test_artifact_binding_rejections(evidence, case):
+@pytest.mark.parametrize("partial", [False, True])
+def test_artifact_binding_rejections(evidence, case, partial):
+    if partial:
+        partial_container(evidence)
     root, _ = evidence
     if case == "checksum":
         put(root, "head-containers.zip", b"wrong archive")
@@ -480,7 +655,11 @@ def test_artifact_binding_rejections(evidence, case):
         "unsafe_rehearsal_reference",
     ],
 )
-def test_nested_e06a_integrity_rejections(evidence, case):
+@pytest.mark.parametrize("partial", [False, True])
+def test_nested_e06a_integrity_rejections(evidence, case, partial):
+    if partial:
+        partial_container(evidence, present=E06A_MEMBERS)
+
     def alter(d):
         if case == "schema":
             d["schema"] = "unsupported/2"
@@ -519,7 +698,10 @@ def test_nested_e06a_integrity_rejections(evidence, case):
 
 
 @pytest.mark.parametrize("kind", ["containers", "language"])
-def test_archive_summary_source_must_match(evidence, kind):
+@pytest.mark.parametrize("partial", [False, True])
+def test_archive_summary_source_must_match(evidence, kind, partial):
+    if partial:
+        partial_container(evidence)
     archive_mutation(
         evidence,
         "head",
@@ -670,7 +852,10 @@ def test_unsafe_bundle_paths_are_refused(evidence, tmp_path, case):
 
 
 @pytest.mark.parametrize("name", ["../outside", "/absolute", "folder/file", ".."])
-def test_unsafe_archive_members_are_rejected(evidence, name):
+@pytest.mark.parametrize("partial", [False, True])
+def test_unsafe_archive_members_are_rejected(evidence, name, partial):
+    if partial:
+        partial_container(evidence)
     archive_mutation(evidence, "head", lambda files: files.update({name: b"never extracted"}))
     with pytest.raises(index.EvidenceError):
         generate(evidence)
@@ -850,7 +1035,10 @@ def test_partial_clone_cannot_fetch_missing_evidence_objects(evidence):
 
 
 @pytest.mark.parametrize("case", ["duplicate_entry", "symlink_entry"])
-def test_zip_duplicate_and_symlink_members_are_refused(evidence, case):
+@pytest.mark.parametrize("partial", [False, True])
+def test_zip_duplicate_and_symlink_members_are_refused(evidence, case, partial):
+    if partial:
+        partial_container(evidence)
     root, _ = evidence
     files = unpacked(root / "head-containers.zip")
     buffer = io.BytesIO()
@@ -1159,13 +1347,19 @@ def test_complete_capture_receipt_and_reordered_keys_are_deterministic(evidence)
 @pytest.mark.parametrize(
     "method", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA]
 )
-def test_corrupt_compressed_member_has_only_fixed_private_diagnostic(evidence, tmp_path, method):
+@pytest.mark.parametrize("partial", [False, True])
+def test_corrupt_compressed_member_has_only_fixed_private_diagnostic(
+    evidence, tmp_path, method, partial
+):
     __tracebackhide__ = True
     import struct
 
     root, source = evidence
     canary = secrets.token_urlsafe(32)
-    summary = json.loads(unpacked(root / "head-language.zip")["summary.json"])
+    if partial:
+        partial_container(evidence)
+    kind = "containers" if partial else "language"
+    summary = json.loads(unpacked(root / f"head-{kind}.zip")["summary.json"])
     summary["private_payload"] = canary
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=method) as archive:
@@ -1176,11 +1370,11 @@ def test_corrupt_compressed_member_has_only_fixed_private_diagnostic(evidence, t
     data[offset + (4 if method == zipfile.ZIP_LZMA else 0)] = (
         255 if method in {zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA} else 7
     )
-    put(root, "head-language.zip", bytes(data))
+    put(root, f"head-{kind}.zip", bytes(data))
     mutate(
         evidence,
         "head-artifacts.json",
-        lambda d: d["artifacts"][1].update(digest="sha256:" + index.sha(data)),
+        lambda d: d["artifacts"][0 if partial else 1].update(digest="sha256:" + index.sha(data)),
     )
     output = tmp_path / canary
     result = private_process(

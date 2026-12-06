@@ -73,3 +73,67 @@ MinIO CVE-2026-40344 and CVE-2026-41145 are **PRESENT_CONTAINED** only for the p
 | A01 Berlin content and scoring | OPEN. B2 synthetic scoring and B5 practice design. | Wrong keys, ambiguity or unsupported practice interpretation. | Assessment lead. H04, item manifest and the rights portion of H05. A01 findings feed final H05 disposition. | Independent item and form review checks provenance, Berlin mapping, wording, keys, rule outputs and version pins. Record findings and approve practice-use limits. | Qualified examiner/assessment authority. ASSESSMENT_VALIDATED pending. | Produce a blinded review packet and exact synthetic answer vectors. |
 | A02 Real participant interpretation and usability | OPEN. B2 automated journeys only. | Candidates misunderstand timers, status or released practice results. | UAT and assessment leads. H06, approved H10 study protocol and authorized environment. Record A02 findings before closing H10. | Observed users complete core tasks and explain result meaning and limits. Review blockers and collect evidence on the corrected revision. | Product, accessibility and assessment authorities. ASSESSMENT_VALIDATED pending for intended practice use. | Prepare scenario scripts and neutral comprehension prompts. |
 | A03 Expanded assessment and AI claims | DEFERRED. B1 synthetic CEFR B1/DTZ, Writing, Speaking and AI paths. | Technical execution mistaken for subject or model validity. | Assessment governance. Future scope, lawful rights and H08 where applicable. | Record independent construct, task, rubric, modality, population and model evidence for each proposed claim. | Qualified assessment and product authorities. ASSESSMENT_VALIDATED pending. | Maintain the exclusion until a dedicated validation plan is authorized. |
+
+## B6 — A-08/E01 technical baseline annex (6 December 2026)
+
+**Classification: TECHNICAL_TESTED. Final pilot release-candidate selection,
+verification and approval remain OPEN.** B6 records an authenticated technical
+snapshot of PR #91's merged revision. B1–B5 remain historical pinned references;
+their counts, conclusions and limitations are unchanged. B6 supplements those
+references without changing the E01 row, closing a gate, selecting a release
+candidate or recording a human decision.
+
+| Source identity | Verified reference |
+| --- | --- |
+| Repository / merged source | [PrüfAI merge `76b2e4a7d745114845b9f665ea70984041662b66`](https://github.com/moaltamimi-unbiasedtalent/PrufAI/commit/76b2e4a7d745114845b9f665ea70984041662b66) |
+| Accepted PR #91 head | `ebf3ebea40f48efc95bd09e923970047e2009df7`, second merge parent; first parent `76651df6666f4dc4f75b34ab1ca3f4ef8c1b06c9` |
+| Accepted-head and merge tree | Both `a7349435fb87f3920f02ba563112f824cc3b3262`; one-file test correction, with no runtime, helper, migration, scanner or workflow changes |
+| Application | [47687676998](https://github.com/moaltamimi-unbiasedtalent/PrufAI/actions/runs/47687676998), `push` on `main`, attempt **1**, completed SUCCESS |
+| Supply-chain | [47687677022](https://github.com/moaltamimi-unbiasedtalent/PrufAI/actions/runs/47687677022), `push` on `main`, attempt **1**, completed SUCCESS |
+
+All five original job logs identify checkout
+`76b2e4a7d745114845b9f665ea70984041662b66`; these are exact-merge executions,
+not substituted PR-head results, reruns or carried-forward checks.
+
+| Original job | Completed execution evidence |
+| --- | --- |
+| [Python 146202817731](https://github.com/moaltamimi-unbiasedtalent/PrufAI/actions/runs/47687676998/job/146202817731) | SUCCESS. All **21 required integration reports** executed with **0 required skips**, matched to signatures derived from the [pinned workflow](https://github.com/moaltamimi-unbiasedtalent/PrufAI/blob/76b2e4a7d745114845b9f665ea70984041662b66/.github/workflows/ci.yml). Real PostgreSQL, guarded MinIO and Redis executed; writer **12**, statement-concurrency **9**, enrollment **8**. General API sweep: **1843 passed / 604 optional skips**, separate from required integrations. |
+| [Web 146202817974](https://github.com/moaltamimi-unbiasedtalent/PrufAI/actions/runs/47687676998/job/146202817974) | SUCCESS. **283 tests**; formatting, lint, type checking and production build passed. |
+| [Browser 146202818149](https://github.com/moaltamimi-unbiasedtalent/PrufAI/actions/runs/47687676998/job/146202818149) | SUCCESS. **60 journeys / 0 skips**. `LID_EXPIRY_ORDER_CHECK = PASS`: both expiry observation orders, two exact authenticated expiry rejections, saved revision preserved, read-only reload and zero unexpected browser mutations. Credential-log control: **6 expected failures**, **1 unsafe control detected**, **0 upload files**. Redirect control: **5 status codes**, **10 redirect denials**, **10 same-origin checks**, **0 second-origin requests**. Application artifacts: **0**. |
+| [Language 146202817585](https://github.com/moaltamimi-unbiasedtalent/PrufAI/actions/runs/47687677022/job/146202817585) | SUCCESS. Original language SBOM/audit archive captured and its digest recomputed; findings remain informational. |
+| [Container/MinIO 146202817911](https://github.com/moaltamimi-unbiasedtalent/PrufAI/actions/runs/47687677022/job/146202817911) | SUCCESS. Scanner acquisition/checksums, all **9 targets**, both MinIO binary-mode Go scans and disposable storage/operations/E06A rehearsals completed. Scan completion is not authorized risk acceptance. |
+
+The repository migration graph was resolved dynamically at the pinned merge.
+`alembic upgrade head` succeeded, and the database reported the same single
+applied head: **`0045_lid_writer_fencing`**. This is historical revision-bound
+evidence, not a permanent expected head for later migrations.
+
+| Original artifact / embedded receipt | Independently recomputed SHA-256 |
+| --- | --- |
+| [Container archive 16003993464](https://github.com/moaltamimi-unbiasedtalent/PrufAI/actions/runs/47687677022/artifacts/16003993464) | `a5ec5a7aae980639cfa7fd4701193c2cb9049b6be173b2c59f505a2b2d64dd9f` |
+| [Language archive 16004235907](https://github.com/moaltamimi-unbiasedtalent/PrufAI/actions/runs/47687677022/artifacts/16004235907) | `651410e3e7654f9e2d39b7fcfed359e93e915b7d995754c02c16a38b45e06411` |
+| Container member `v1-e06a-release-manifest.json` and its `.sha256` receipt | `b83ffdb0175c46025538ccd33723ecff0a206bbd48faab46d7668f16dfbe0377` |
+| Container member `v1-e06a-rehearsal.json` | `4191fc75d2412179e5d9b4915fc2d75eff997503c5769f8fb110b89674bd9c71` |
+
+Archive hashes matched authenticated GitHub metadata. The existing
+[D-01 verifier](v1-evidence-index/README.md) reconciled the unchanged E06A schema,
+source commit/tree, run/attempt, configuration, migration, manifest and rehearsal
+checksums. Hosted synthetic restore evidence reported zero missing/orphaned
+objects and zero checksum/metadata mismatches. Acquisition/custody records remain
+private outside Git. GitHub artifacts had 30-day retention, expiring on
+5 January 2027; missing or expired evidence must subsequently be reported
+UNAVAILABLE or NOT VERIFIED, not assumed current. D-01 local consistency checks
+do not independently authenticate GitHub records or establish human approval.
+
+The prior independent executable PR #91 technical recommendation was PASS;
+the exact-merge reconciliation is separate evidence. Neither supplies an
+authorized human disposition. PR #91 had **zero submitted GitHub reviews** at
+capture; its merge-review exception remains OPEN. Preserve PR #89's original
+queued Supply-chain history and PR #90's original failed Browser observation
+and answer-bearing synthetic artifact. Later success does not resolve the
+decoder APT acquisition cause: **UNRESOLVED**. E05 historical startup remains
+**ROOT CAUSE UNRESOLVED**.
+
+R86-01, R81-01, backend-guard P2, legacy-fence P2, P1 acceptance, H10, PR #60 P2,
+E02A-S1 and historical review exceptions remain **OPEN** pending their authorized
+decisions. **E03A BLOCKED. Production readiness NO. Pilot launch NOT AUTHORIZED.**

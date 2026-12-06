@@ -947,15 +947,189 @@ test("LiD Standards, institution and candidate run the real Berlin practice jour
     const first = started.runtime_plan.modules[0].sections[0].tasks[0].items[0];
     const saved = apiResponse(page, `/responses/${first.binding_id}`, "PUT");
     await page.getByRole("radio").first().check();
-    expect((await saved).status()).toBe(200);
-    execFileSync(
-      "python3",
-      ["tests/browser/expire-lid-attempt.py", prepared.id],
-      { timeout: 30000 },
-    );
-    const denied = apiResponse(page, "/navigate", "POST");
-    await page.getByRole("button", { name: "Nächste Frage" }).click();
-    expect((await denied).status()).toBe(409);
+    const acknowledgement = await saved;
+    expect(acknowledgement.status()).toBe(200);
+    const acknowledged = await acknowledgement.json();
+    expect(acknowledged.revision).toBe(1);
+    const scope = await practiceBarrierScope(page, owner);
+    await practiceAuthoritativeReady(page, scope, started);
+    const root = `${candidate}/exam-attempts/${prepared.id}`;
+    let writerHeaders;
+    let confirmedResponses;
+    let confirmedBinding;
+    const barrier = await holdPracticeBarrier(page, scope, prepared.id);
+    try {
+      expect(barrier.outboxCount).toBe(0);
+      expect(barrier.fencePresent).toBe(false);
+      const authorityResponse = await privateRequest(
+        page,
+        "GET",
+        root + "/writer",
+        {
+          headers: {
+            ...scoped(owner, orgId),
+            "X-PrufAI-Writer-ID": barrier.writerId,
+          },
+        },
+      );
+      expect(authorityResponse.status()).toBe(200);
+      const authority = await authorityResponse.json();
+      expect({
+        owned: authority.owned,
+        status: authority.status,
+        generation: authority.generation,
+      }).toEqual({
+        owned: true,
+        status: "IN_PROGRESS",
+        generation: started.writer.generation,
+      });
+      writerHeaders = {
+        ...scoped(owner, orgId),
+        "X-PrufAI-Writer-ID": barrier.writerId,
+        "X-PrufAI-Writer-Generation": String(authority.generation),
+      };
+      const response = await privateRequest(page, "GET", root + "/runtime", {
+        headers: scoped(owner, orgId),
+      });
+      expect(response.status()).toBe(200);
+      const state = await response.json();
+      expect(state.status).toBe("IN_PROGRESS");
+      const answer = state.responses.find(
+        (response) => response.binding_id === first.binding_id,
+      );
+      expect(answer?.revision).toBe(acknowledged.revision);
+      // Boolean diagnostics never print the answer-bearing payload.
+      expect(
+        JSON.stringify(answer?.payload) ===
+          JSON.stringify(acknowledged.payload),
+      ).toBe(true);
+      confirmedResponses = JSON.stringify(state.responses);
+      confirmedBinding = state.session.current_binding_id;
+    } finally {
+      await releasePracticeBarrier(page);
+    }
+
+    // Hold status responses, not application guards. This forces the backend
+    // rejection to precede UI reconciliation instead of racing the 2s poll.
+    let holdStatus = false;
+    let heldReads = 0;
+    let releaseStatus;
+    const statusGate = new Promise((resolve) => {
+      releaseStatus = resolve;
+    });
+    const inFlight = new Set();
+    const statusHandlers = new Set();
+    const statusRoute = (url) =>
+      [root + "/writer", root + "/runtime", root + "/heartbeat"].includes(
+        url.pathname,
+      );
+    await page.route(statusRoute, async (route) => {
+      let handled;
+      const handler = new Promise((resolve) => {
+        handled = resolve;
+      });
+      statusHandlers.add(handler);
+      if (holdStatus) {
+        heldReads += 1;
+        await statusGate;
+      }
+      let completed;
+      const completion = new Promise((resolve) => {
+        completed = resolve;
+      });
+      inFlight.add(completion);
+      try {
+        const upstream = await callUpstream(route);
+        await route.fulfill({ response: upstream });
+      } finally {
+        inFlight.delete(completion);
+        completed();
+        statusHandlers.delete(handler);
+        handled();
+      }
+    });
+    const browserMutations = [];
+    const observeMutation = (request) => {
+      const path = new URL(request.url()).pathname;
+      if (
+        (request.method() === "POST" &&
+          ["/writer", "/navigate", "/submit", "/start"].some(
+            (suffix) => path === root + suffix,
+          )) ||
+        (request.method() === "PUT" && path.startsWith(root + "/responses/"))
+      )
+        browserMutations.push(path);
+    };
+    page.on("request", observeMutation);
+    async function expectExpiredNavigationRejection() {
+      const denied = await privateRequest(
+        page,
+        "POST",
+        `${root}/navigate?binding_id=${encodeURIComponent(first.binding_id)}`,
+        {
+          writerContext: false,
+          headers: writerHeaders,
+        },
+      );
+      expect(denied.status()).toBe(409);
+      expect((await denied.json()).detail).toBe("RUNTIME.ATTEMPT_EXPIRED");
+      const verified = await privateRequest(page, "GET", root + "/runtime", {
+        headers: scoped(owner, orgId),
+      });
+      expect(verified.status()).toBe(200);
+      const state = await verified.json();
+      expect(state.status).toBe("EXPIRED");
+      expect(state.writer.generation).toBe(
+        Number(writerHeaders["X-PrufAI-Writer-Generation"]),
+      );
+      expect(JSON.stringify(state.responses) === confirmedResponses).toBe(true);
+      expect(state.session.current_binding_id).toBe(confirmedBinding);
+    }
+    try {
+      holdStatus = true;
+      await Promise.all([...inFlight]);
+      const held = page.waitForRequest(
+        (request) =>
+          request.method() === "GET" &&
+          new URL(request.url()).pathname === root + "/writer",
+      );
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await held;
+      await expect.poll(() => heldReads).toBeGreaterThan(0);
+      execFileSync(
+        "python3",
+        ["tests/browser/expire-lid-attempt.py", prepared.id],
+        { timeout: 30000 },
+      );
+      await test.step("backend expiry rejection precedes UI reconciliation", async () => {
+        await expectExpiredNavigationRejection();
+        await expect(
+          page.getByRole("region", { name: "Prüfungszeit abgelaufen" }),
+        ).toHaveCount(0);
+        expect(browserMutations).toHaveLength(0);
+      });
+      holdStatus = false;
+      releaseStatus();
+      await expect(
+        page.getByRole("region", { name: "Prüfungszeit abgelaufen" }),
+      ).toBeVisible();
+      await test.step("UI reconciliation precedes another backend navigation attempt", async () => {
+        await expect(
+          page.getByRole("button", { name: "Nächste Frage" }),
+        ).toBeDisabled();
+        await expect(
+          page.getByRole("button", { name: "Übung abgeben" }),
+        ).toBeDisabled();
+        await expect(page.getByRole("radio").first()).toBeDisabled();
+        await expectExpiredNavigationRejection();
+        expect(browserMutations).toHaveLength(0);
+      });
+    } finally {
+      holdStatus = false;
+      releaseStatus();
+      await Promise.all([...statusHandlers]);
+      await page.unroute(statusRoute);
+    }
     for (const afterReload of [false, true]) {
       if (afterReload) await page.reload();
       const notice = page.getByRole("region", {
@@ -969,9 +1143,26 @@ test("LiD Standards, institution and candidate run the real Berlin practice jour
       await expect(page.getByRole("radio").first()).toBeChecked();
       await expect(page.getByRole("radio").first()).toBeDisabled();
       await expect(
+        page.getByRole("button", { name: "Nächste Frage" }),
+      ).toBeDisabled();
+      await expect(
         page.getByRole("button", { name: "Übung abgeben" }),
       ).toBeDisabled();
     }
+    const reloaded = await privateRequest(page, "GET", root + "/runtime", {
+      headers: scoped(owner, orgId),
+    });
+    expect(reloaded.status()).toBe(200);
+    const finalState = await reloaded.json();
+    expect(finalState.status).toBe("EXPIRED");
+    expect(JSON.stringify(finalState.responses) === confirmedResponses).toBe(
+      true,
+    );
+    expect(browserMutations).toHaveLength(0);
+    page.off("request", observeMutation);
+    console.log(
+      "LID_EXPIRY_ORDER_CHECK = PASS (2 authenticated expiry rejections, both event orders, 0 browser mutations, saved revision preserved, reload read-only)",
+    );
   });
 });
 

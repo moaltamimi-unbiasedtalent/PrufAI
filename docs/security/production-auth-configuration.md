@@ -20,3 +20,5 @@ Development and test defaults remain unchanged. The separate `aws-s3-trial` fact
 The production backend-guard P2 remains OPEN pending independent acceptance and authorized disposition. R81-01 authorized closure also remains OPEN; the backend correction retains its protected JSON entry point, model redaction and private unsafe-diagnostic negative control.
 
 PR #60 P2 and E02A-S1 remain OPEN; E03A remains BLOCKED. Legacy-fence P2 formal closure, P1 acceptance, H10 and historical merge-review exceptions remain OPEN. The E05 historical startup timeout remains ROOT CAUSE UNRESOLVED. Production readiness is NO and pilot launch is NOT AUTHORIZED.
+
+The [A-06/O02 synthetic signing-key cutover rehearsal](../operations/auth-key-rotation-rehearsal.md) tests key replacement, the independent persistence of active refresh sessions, explicit fixture-session revocation and key rollback against the same disposable database. It is not a production rotation policy. Pre-revocation backup restoration remains separately NOT RUN; the existing same-key restore control is unchanged.

@@ -501,6 +501,50 @@ def test_valid_deterministic_redacted_projection_does_not_modify_inputs(evidence
         assert hashlib.sha256((tmp_path / "out1" / name).read_bytes()).hexdigest() == digest
 
 
+def test_a08_annex_preserves_history_and_reuses_d01_evidence_contract(evidence):
+    register = (ROOT / "docs/releases/v1-readiness-register.md").read_text()
+    history, annex = register.split("## B6 — A-08/E01 technical baseline annex", 1)
+    historical_baselines = history.split("## Baseline evidence\n", 1)[1].split(
+        "## Engineering gates\n", 1
+    )[0]
+    # B1–B5 stay byte-identical; this does not freeze unrelated future gate rows.
+    assert index.sha(historical_baselines.encode()) == (
+        "e802ba06de89a760c60be6530df1812b66587f9cb1352c8946f4c9a3f9dd969a"
+    )
+    baseline = "76b2e4a7d745114845b9f665ea70984041662b66"
+    assert f"/commit/{baseline}" in annex
+    assert f"/blob/{baseline}/.github/workflows/ci.yml" in annex
+    for run_id, job_ids in {
+        47687676998: (146202817731, 146202817974, 146202818149),
+        47687677022: (146202817585, 146202817911),
+    }.items():
+        for job_id in job_ids:
+            assert f"/actions/runs/{run_id}/job/{job_id}" in annex
+    assert "Classification: TECHNICAL_TESTED" in annex
+    assert "without changing the E01 row" in annex
+    assert "E03A BLOCKED. Production readiness NO. Pilot launch NOT AUTHORIZED." in annex
+
+    # Reuse the existing offline fixture and validator, not a second generator
+    # or a claim that synthetic receipts authenticate the real B6 capture.
+    root, _ = evidence
+    mutate(evidence, "index-input.json", lambda data: data.update(example_only=False))
+    request = get(root, "index-input.json")
+    first, second = generate(evidence), generate(evidence)
+    assert index.canonical(first) == index.canonical(second)
+    revision = first["revisions"][1]
+    assert {key: revision["source"][key] for key in ("sha", "tree")} == request["sources"]["merge"]
+    for workflow in revision["workflows"]:
+        assert workflow["run_id"] == request["runs"]["merge"][workflow["kind"]]
+        assert workflow["attempt"] == 1
+    assert revision["required_integrations"]["verification"] == "LOCAL_PARSED"
+    assert revision["required_integrations"]["required_skips"] == 0
+    assert revision["release"]["verification"] == "LOCAL_CHECKSUMS_MATCHED"
+    assert first["evidence_classification"] == "TECHNICAL_TESTED"
+    assert first["github_authenticity"] == first["security_acceptance"] == "NOT VERIFIED"
+    assert first["decisions"]["H10"] == "OPEN" and first["decisions"]["E03A"] == "BLOCKED"
+    assert first["production_readiness"] == "NO" and first["pilot_launch"] == "NOT AUTHORIZED"
+
+
 @pytest.mark.parametrize(
     "field,value",
     [

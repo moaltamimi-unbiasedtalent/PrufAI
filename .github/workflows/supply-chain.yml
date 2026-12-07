@@ -107,6 +107,13 @@ jobs:
           python scripts/storage-readiness/auth_rotation.py "$RUNNER_TEMP/o1a-containers" --profile SYNTHETIC_TEST
           cd "$RUNNER_TEMP/o1a-containers"
           sha256sum --check auth-rotation-readiness.sha256
+      - name: Rehearse synthetic older-backup session invalidation
+        env:
+          PYTHONPATH: ${{ github.workspace }}/services/api
+        run: |
+          python scripts/storage-readiness/auth_restore.py "$RUNNER_TEMP/o1a-containers" --profile SYNTHETIC_TEST
+          cd "$RUNNER_TEMP/o1a-containers"
+          sha256sum --check auth-restore-readiness.sha256
       - name: Summarize image and binary evidence
         if: always()
         env:

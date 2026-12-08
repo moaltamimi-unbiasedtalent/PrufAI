@@ -1,11 +1,13 @@
 # PrüfAI local product walkthrough
 
-This explicit development mode demonstrates one original German reading question,
-a candidate assignment, a real save/resume/submit flow, and institution inspection
-of persisted assignments and a human-reviewed synthetic practice result.
-No official provider material, invented audio objects, transcripts or AI judgments
-are included. The Control Centre MVP provides a separate, read-only platform
-governance workspace using actual stored metadata and platform permissions.
+This explicit development mode supplies original synthetic practice fixtures for
+objective, human Writing and separately configured private-audio human Speaking
+journeys. The baseline reading assignment exercises real save/resume/submit and
+institution result inspection. No candidate Writing/audio responses, fabricated
+assessments, authentic transcripts or AI judgments are supplied by the seed.
+Control Centre inspection and any permitted workbench actions use actual stored
+metadata and permissions; platform access does not grant tenant marking rights.
+No official provider material or certification authority is included.
 
 ## Start the services
 
@@ -15,9 +17,11 @@ governance workspace using actual stored metadata and platform permissions.
    vector extension cannot apply the existing migrations. Preserve existing
    volumes/databases. An existing native PostgreSQL/pgvector installation is also
    supported; use a dedicated local database rather than resetting developer data.
-2. Start Redis if needed. MinIO is not required for this objective-only demo;
-   local audio demonstration is unavailable. The required remote CI storage
-   regressions still run against real MinIO.
+2. Start the dedicated local Redis service when using the Redis authentication
+   backend. MinIO is not required for the objective-only memory-storage path.
+   Recorded audio instead requires the separate private S3-compatible storage
+   and media-runtime setup in [Recorded audio](recorded-audio.md). Do not point
+   this walkthrough at editorial, incident, UAT or production resources.
 3. Set `DATABASE_URL` to that PostgreSQL database and run, from `services/api`:
 
    ```sh
@@ -76,33 +80,85 @@ account's offline queue. No tokens or response payloads are put in URL parameter
 
 ## Demo access
 
-All seven accounts use the local-only password configured with
-`PRUFAI_DEMO_PASSWORD` during seeding.
+The baseline and additional fixture accounts use the local-only password
+configured with `PRUFAI_DEMO_PASSWORD` during the explicit seed invocation.
+Ask the local operator for that value. Do not copy credentials into this guide,
+browser storage, URLs or evidence uploads.
 
-| Account | Role | Walkthrough |
-| --- | --- | --- |
-| `candidate@demo.prufai.local` | Candidate | assigned original question; save twice, resume, submit |
-| `reviewer@demo.prufai.local` | Existing EXAM_MANAGER role | institution candidate/exam/result inspection |
-| `admin@demo.prufai.local` | Existing INSTITUTION_ADMIN role | institution inspection and authorized governance queues |
-| `history@demo.prufai.local` | Candidate | existing genuine submitted objective attempt and practice result |
-| `golden.candidate@demo.prufai.local` | Candidate | integrated B1 journey; starts without an assignment, attempt or result |
-| `writing.candidate@demo.prufai.local` | Candidate | original human-only Writing fixture; starts without an assignment, response or assessment |
-| `platform.admin@demo.prufai.local` | Existing PRUFAI_SUPER_ADMIN platform role | read-only Control Centre; no tenant membership or candidate impersonation |
+### Baseline synthetic accounts
 
-These credentials are synthetic and must never be reused outside local development.
-Operators can set `PRUFAI_DEMO_PASSWORD` when seeding. Passwords are not printed by
-the seed, persisted in browser token storage, or filled into the login form.
-The default guide describes the default local password; with a custom seed
-password, use the operator-provided value instead.
+| Account                              | Role / purpose                                             |
+| ------------------------------------ | ---------------------------------------------------------- |
+| `candidate@demo.prufai.local`        | Candidate with the original reading assignment             |
+| `history@demo.prufai.local`          | Existing submitted/scored objective example for inspection |
+| `golden.candidate@demo.prufai.local` | Fresh objective B1 journey; requires staff assignment      |
+| `reviewer@demo.prufai.local`         | EXAM_MANAGER: institution inspection and authorized review |
+| `admin@demo.prufai.local`            | INSTITUTION_ADMIN: assignments and authorized governance   |
+| `platform.admin@demo.prufai.local`   | Platform-only Control Centre role, no tenant impersonation |
 
-The [governed human Writing foundation](writing-human-foundation.md) adds a
-separate original B1 Writing task and a **draft** rubric. Admin and Reviewer must
-request review, approve and publish the rubric through authenticated actions
-before assigning and marking that task. Its independent human review does not
-create an AI proposal, release a result or issue a certificate.
-The [integrated human Writing walkthrough](integrated-writing.md) continues from
-that approval through real scoring, separate result review/release and a
-candidate-visible practice Statement of Results.
+### Additional seed scenarios
+
+| Account                                        | Fixture / prerequisites                                                               |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `writing.candidate@demo.prufai.local`          | Human Writing; exact rubric approval/publication, assignment and two-human assessment |
+| `audio.candidate@demo.prufai.local`            | Original recorded-audio evidence; private storage and media validation                |
+| `speaking.candidate@demo.prufai.local`         | Human Speaking assessment; published rubric and submitted private audio               |
+| `speaking.results.candidate@demo.prufai.local` | Human Speaking through scoring, review and release                                    |
+| `speaking.results.pending@demo.prufai.local`   | Pending/incomplete Speaking negative scenario                                         |
+| `speaking.outsider@demo.prufai.local`          | Separate institution for access-isolation checks                                      |
+| `transcription.candidate@demo.prufai.local`    | Transcription execution fixture, not evidence of an available executor                |
+| `ai-writing.candidate@demo.prufai.local`       | TEST ONLY Writing proposal fixture, not genuine AI acceptance                         |
+| `ai-speaking.candidate@demo.prufai.local`      | TEST ONLY Speaking proposal fixture, not genuine AI acceptance                        |
+
+The seed reconciles these scenario prerequisites, not completed candidate work or
+provider execution. It preserves existing assignments, response revisions and
+submitted attempts; it does not reset a used journey. Use a fresh dedicated
+synthetic database for a fresh walkthrough. Never reuse these identities or
+credentials outside development.
+
+### Objective-only memory-storage walkthrough
+
+Use the explicit memory-storage configuration above for the original reading
+question and Golden B1 journey. Staff assign the exam, the candidate saves and
+submits, and staff score and complete human result review/approval before the
+separate release and Statement of Results actions. Submission/scoring alone do
+not make a private result visible. Memory objects are not durable audio evidence.
+
+### Governed human Writing workflow
+
+The seed adds an original task and a **DRAFT** rubric. Admin requests exact rubric
+review; a different authorized human approves it; publish the approved version
+before assigning and assessing the task. The candidate writes, saves confirmed
+revisions and submits. One assessor enters all HUMAN criteria; another reviews
+and approves. Scoring, human result review/approval, explicit release and practice
+Statement of Results issuance remain separate actions. Writing itself requires
+neither audio nor an AI proposal. Follow the existing
+[integrated Writing walkthrough](integrated-writing.md) and
+[human Writing foundation](writing-human-foundation.md).
+
+### Private-audio human Speaking workflow
+
+Configure dedicated private S3-compatible storage and supported media validation
+using [Recorded audio](recorded-audio.md); never substitute memory objects for
+recorded evidence. The existing storage setup preserves its volumes and refuses
+unsafe pre-existing configuration. A flag or endpoint is not a successful live
+probe or production containment proof.
+
+After exact rubric review/approval/publication and assignment, the candidate
+records, finalizes, replays, attaches the verified asset, saves and submits.
+One assessor listens and proposes all HUMAN criteria/spans; a different reviewer
+approves the immutable assessment. Use the existing
+[human Speaking foundation](speaking-human-foundation.md) and
+[Speaking-results walkthrough](integrated-speaking-results.md) for readiness,
+scoring, result review, separate release and statement issuance. Physical
+microphone, codec, device and human accessibility evidence remains outstanding.
+
+Transcription and AI execution require separately approved/configured workers
+and providers. Seeded TEST ONLY profiles do not establish worker liveness,
+authentic recognition, AI assessment quality or provider approval. Human-only
+workflows do not depend on them. See [transcription execution](transcription-execution.md),
+[Writing proposals](ai-writing-proposals.md) and [Speaking proposals](ai-speaking-proposals.md).
+This guide does not start any provider or worker.
 
 ### Integrated B1 seed fixture
 
@@ -170,9 +226,10 @@ without changing its credentials or granting membership.
    `/control-center` must show access denied. The server independently rejects
    their calls to `/api/v1/platform/control-center/*`; choosing an organisation
    or sending a platform-looking header cannot grant platform permissions.
-7. Writing/Speaking queues are empty for the valid synthetic objective dataset.
-   Exam Studio is labelled a preview; its authoring UI is not advertised as
-   connected.
+7. Writing/Speaking queues remain empty until their separate candidates submit
+   eligible work. Follow the exact human workflow above rather than expecting
+   seeded responses or completed assessments. Exam Studio remains a preview;
+   its authoring UI is not advertised as connected.
 
 The shell provides loading/error/retry and explicit access-restricted states.
 The `/status` endpoint is a basic liveness surface, not database readiness proof.
@@ -202,3 +259,15 @@ demo identity, and checks server-side Control Centre permission and safe metadat
 boundaries. Platform audit views expose event/actor/entity references and safe
 correlation fields, never the raw audit metadata, candidate answers, prompts,
 passwords, tokens or reviewer-private notes.
+
+## Unchanged release and acceptance boundaries
+
+This guide supplies no official certification, approved Berlin form, provider
+processing permission or pilot launch authority. Role/tenant guards, immutable
+history and independent human review remain authoritative. Switching demo
+accounts does not satisfy actual independent human UAT.
+
+H10, formal findings, P1 acceptance, historical review exceptions (including
+PR #94), O03 operational verification and O02 production verification remain
+**OPEN**. E03A remains **BLOCKED**. Decoder/E05 historical causes remain
+**UNRESOLVED**. Production readiness **NO**; pilot launch **NOT AUTHORIZED**.

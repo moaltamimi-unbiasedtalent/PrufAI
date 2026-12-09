@@ -140,7 +140,7 @@ def main() -> int:
         if len(sys.argv) != 3:
             raise ValueError("evidence directory and expected image required")
         verify(Path(sys.argv[1]), sys.argv[2])
-    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, RecursionError):
         # Never print raw input, paths, parser excerpts or subprocess diagnostics.
         print("DECODER_PACKAGE_CHECK = FAIL")
         return 1

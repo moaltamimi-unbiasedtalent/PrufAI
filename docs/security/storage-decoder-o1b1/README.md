@@ -28,3 +28,54 @@ The guard rejects the marker in all parsed header values, including duplicates, 
 **Classification for the verified repository topology only:** `VULNERABILITY_PRESENT_BUT_CONTAINED`. The MinIO executable remains affected, and the scanner findings remain visible. The proof excludes an operator with Docker or in-container execution privileges, existing running containers, shared network namespaces, externally configured object-store endpoints and any production topology. Do not apply this claim to a container that bypasses its entrypoint or to an existing environment that has not been separately verified.
 
 Other O1A findings remain open, including MinIO application and dependency advisories, CI service and builder OS packages, the end-of-life demo Redis base, the development `minimatch` advisory and incomplete browser or hosted runner provenance. No production artifact, risk acceptance, existing data volume, deployment or licensing decision is covered by this work.
+
+## Targeted Noble glibc correction — CVE-2026-136270
+
+The PR #95 merge `dee325ee90bcd54a05560bfc2e0de8e25e92e7ef` container artifact
+`16278603985` recorded `libc6` and `libc-bin` at `2.39-0ubuntu8.9` in the
+Ubuntu 24.04 decoder. Both rows describe one glibc advisory. Canonical identifies
+`2.39-0ubuntu8.13` as Noble's fixed source-package version:
+[Ubuntu CVE record](https://ubuntu.com/security/CVE-2026-136270) and
+[USN-9730-1](https://ubuntu.com/security/notices/USN-9730-1).
+The upstream issue requires attacker influence over `OUTPUT_CHARSET` and the
+ability to execute a setuid/AT_SECURE program. An advisory status of `fixed`
+means a vendor fix exists; it is not proof that the scanned image contains it.
+
+The decoder recipe now extends its existing named package upgrade with `libc6`
+and `libc-bin`, asserting each installed Debian version is at least
+`2.39-0ubuntu8.13`. It retains the Ubuntu and CA-builder digest pins, the exact
+FFmpeg pin, the APT minimum, signed HTTPS repositories, `Acquire::Retries=0`,
+and the unprivileged image entrypoint. This is a separate glibc backport, not a
+replacement for the historical APT correction.
+
+The existing `decoder-apt-versions.tsv` remains a two-column package/version
+receipt; it now contains all four APT/glibc package rows. The read-only
+`scripts/check-decoder-evidence.py` gate uses Debian's `dpkg --compare-versions`,
+requires complete matching package inventory and image identities, and rejects
+either targeted CVE in the decoder report. Missing, malformed, duplicate or
+conflicting evidence fails closed with a fixed diagnostic. Other findings stay
+visible and informational. No scanner suppression, scanner-version change,
+new artifact schema, D-01/E06A change or application-runtime change is included.
+
+Focused regressions cover the original old-version/fix-available observation,
+each package floor (including Debian prerelease ordering), retained target CVEs,
+missing/stale identity and package evidence, safe malformed-input diagnostics,
+read-only inputs and unrelated informational findings. Local execution needs
+Debian's comparator; on a non-Debian development host, use only a separately
+owned disposable Debian image as the test comparator, never replace version
+ordering with lexical comparison. Required hosted execution uses Ubuntu's dpkg.
+Fresh built-image package/scan receipts and the existing actual-codec,
+PostgreSQL/guarded-MinIO/Redis and full exact-head CI remain acceptance evidence.
+
+The application Docker caller still supplies non-root UID/GID, capability drop,
+`no-new-privileges`, no network, read-only filesystem and bounded resources; it
+forwards no request-controlled environment or arbitrary program selection.
+Source/command evidence does not establish a deployed target's actual controls.
+Native-host package versions, setuid modes and production reachability remain
+NOT VERIFIED. Do not turn these restrictions into blanket risk acceptance.
+
+Formal findings, P1 acceptance, H10, historical review exceptions, O03 operational
+verification and O02 production verification remain OPEN. E03A remains BLOCKED;
+production readiness NO and pilot launch NOT AUTHORIZED. Historical decoder APT
+acquisition and E05 startup causes remain UNRESOLVED. A successful package fix or
+later CI run does not explain those earlier failures or supply human approval.

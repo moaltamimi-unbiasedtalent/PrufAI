@@ -276,3 +276,19 @@ def test_missing_debian_comparator_fails_closed(
     bundle.save()
     monkeypatch.setenv("PATH", "/nonexistent/decoder-comparator")
     bundle.run()
+
+
+@pytest.mark.parametrize("file", FILES[:2], ids=["identity", "trivy"])
+@pytest.mark.parametrize("complete", [False, True], ids=["truncated", "complete"])
+def test_deeply_nested_json_has_only_fixed_safe_diagnostics(
+    bundle: Bundle, file: str, complete: bool
+) -> None:
+    bundle.save()
+    canary = "SYNTHETIC_UNPRINTED_DECODER_CANARY"
+    data = '{"private":' + json.dumps(canary) + ',"nested":' + "[" * 2048
+    if complete:
+        data += "0" + "]" * 2048 + "}"
+    (bundle.path / file).write_text(data)
+    result = bundle.run()
+    safe = canary not in result.stdout + result.stderr and "Traceback" not in result.stderr
+    assert safe, "private input or traceback appeared in a decoder diagnostic"

@@ -322,3 +322,53 @@ describe("workspace boundaries", () => {
     );
   });
 });
+
+describe("development walkthrough capability boundaries", () => {
+  it.each([
+    ["development", "1", true],
+    ["development", "0", false],
+    ["development", undefined, false],
+    ["production", "1", false],
+    ["test", "1", false],
+  ])("gates helpers for %s / %s", (environment, flag, expected) => {
+    expect(developmentDemoEnabled(environment, flag)).toBe(expected);
+  });
+
+  it.each([
+    "/institution/rubrics",
+    "/institution/writing-reviews",
+    "/institution/speaking-reviews",
+    "/exam-studio",
+    "/source-review",
+  ])("keeps excluded pilot route %s denied", (path) => {
+    const member: Membership = {
+      organisation_id: "synthetic-school",
+      organisation_name: "Synthetic school",
+      status: "ACTIVE",
+      role_keys: ["INSTITUTION_ADMIN"],
+      permissions: ["rubric.read", "subjective.read", "exam.read"],
+    };
+    expect(canViewRoute(path, member, [], true, true)).toBe(false);
+  });
+
+  it("does not grant candidate or tenant rights from guide visibility", () => {
+    const member: Membership = {
+      organisation_id: "synthetic-school",
+      organisation_name: "Synthetic school",
+      status: "ACTIVE",
+      role_keys: ["EXAMINER"],
+      permissions: ["organisation.read"],
+    };
+    expect(developmentDemoEnabled("development", "1")).toBe(true);
+    expect(canViewRoute("/candidate", member)).toBe(true);
+    expect(canViewRoute("/institution/writing-reviews", member)).toBe(false);
+    expect(canViewRoute("/institution/assignments", member)).toBe(false);
+    expect(canViewRoute("/control-center", member)).toBe(false);
+    expect(canViewRoute("/candidate", { ...member, status: "SUSPENDED" })).toBe(
+      false,
+    );
+    expect(
+      canViewRoute("/candidate", undefined, ["platform.control_center.read"]),
+    ).toBe(false);
+  });
+});

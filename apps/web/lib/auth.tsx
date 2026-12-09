@@ -444,8 +444,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       )}
       {demoMode && !pilotActive(user) && (
         <div style={styles.banner}>
-          Synthetic practice data · no official provider material · local audio
-          demonstration unavailable.
+          Synthetic practice data · no official provider material. Objective
+          practice can use development memory storage; recorded audio requires
+          separately configured private S3-compatible storage and supported
+          media validation.
         </div>
       )}
       {error && (

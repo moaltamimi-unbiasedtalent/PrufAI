@@ -12,6 +12,65 @@ const {
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
 
+// Audit output is deliberately minimized: never retain axe HTML, selectors,
+// accessible names, answer text, URLs, credentials or private identifiers.
+async function accessibilitySnapshot(page) {
+  await page.addScriptTag({ path: require.resolve("axe-core/axe.min.js") });
+  return page.evaluate(async () => {
+    const result = await window.axe.run(document, {
+      runOnly: {
+        type: "tag",
+        values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"],
+      },
+    });
+    const ids = [...document.querySelectorAll("[id]")].map((node) => node.id);
+    const references = [
+      ...document.querySelectorAll("[aria-labelledby], [aria-describedby]"),
+    ].flatMap((node) =>
+      ["aria-labelledby", "aria-describedby"].flatMap((name) =>
+        (node.getAttribute(name) || "").split(/\s+/).filter(Boolean),
+      ),
+    );
+    return {
+      violations: result.violations.map(({ id, impact, nodes }) => ({
+        rule: id,
+        impact,
+        count: nodes.length,
+      })),
+      incomplete: result.incomplete.map(({ id, nodes }) => ({
+        rule: id,
+        count: nodes.length,
+      })),
+      duplicateIds: ids.length - new Set(ids).size,
+      unresolvedReferences: references.filter(
+        (id) => ids.filter((value) => value === id).length !== 1,
+      ).length,
+    };
+  });
+}
+
+async function auditPracticeState(page, state) {
+  await test.step(`E05B accessibility: ${state}`, async () => {
+    const result = await accessibilitySnapshot(page);
+    expect(result.violations, "Accessibility rule failures (redacted)").toEqual(
+      [],
+    );
+    expect(
+      result.incomplete.filter((item) => item.rule === "aria-prohibited-attr"),
+      "Unsupported ARIA attributes require a supported semantic role",
+    ).toEqual([]);
+    expect(result.duplicateIds, "Duplicate DOM ID count").toBe(0);
+    expect(
+      result.unresolvedReferences,
+      "Missing or ambiguous ARIA references",
+    ).toBe(0);
+    // Incomplete checks require human review; they are not reported as passes.
+    console.log(
+      `E05B_AUDIT ${state} PASS; manual-review-rules=${result.incomplete.map((item) => item.rule).join(",") || "none"}`,
+    );
+  });
+}
+
 const standards = "/api/v1/platform/standards";
 const lid = `${standards}/lid`;
 const packs = "/api/v1/platform/standard-pack-versions";
@@ -550,6 +609,7 @@ test("LiD Standards, institution and candidate run the real Berlin practice jour
       .getByRole("region", { name: "Verbleibende Zeit" })
       .locator("[aria-live=polite]");
     await expect(live).toHaveText("Noch 5 Minuten");
+    await auditPracticeState(page, "timer-milestone");
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await expect(live).toHaveText("Noch 5 Minuten");
     await page.unroute("**/heartbeat");
@@ -750,6 +810,7 @@ test("LiD Standards, institution and candidate run the real Berlin practice jour
         "The practice result will appear after your institution reviews and releases it.",
       );
       await expect(result).not.toContainText("answers correct");
+      await auditPracticeState(candidatePage, "result-withheld");
       await logout(candidatePage);
     } finally {
       await candidatePage.close();
@@ -855,6 +916,33 @@ test("LiD Standards, institution and candidate run the real Berlin practice jour
       exact: true,
     });
     await expect(section).toContainText("15 of 33 answers correct");
+    await expect(section).toHaveAttribute("lang", "en");
+    await auditPracticeState(page, "result-available");
+    const resultPath = `${candidate}/exam-attempts/${attemptId}/lid-practice-result`;
+    const resultRoute = (url) => url.pathname === resultPath;
+    await page.route(resultRoute, (route) =>
+      route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "SERVICE_UNAVAILABLE" }),
+      }),
+    );
+    try {
+      await page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
+      await expect(section.getByRole("alert")).toHaveAttribute("lang", "de");
+      await expect(section).not.toContainText("answers correct");
+      await auditPracticeState(page, "result-error");
+    } finally {
+      await page.unroute(resultRoute);
+    }
+    const recovered = apiResponse(page, resultPath);
+    await section
+      .getByRole("button", { name: "Refresh practice result" })
+      .click();
+    expect((await recovered).status()).toBe(200);
+    await expect(section).toContainText("15 of 33 answers correct");
+    await auditPracticeState(page, "result-recovered");
+
     await expect(section).toContainText("Practice jurisdiction: Berlin");
     await expect(section).toContainText("Classification: PRACTICE");
     await expect(section).toContainText(
@@ -2916,6 +3004,7 @@ test("Berlin localized routes announce German loading and recover from the initi
       .filter({ hasText: "Übung wird geladen…" });
     await expect(loading).toBeVisible();
     await expect(page.locator("main")).toHaveAttribute("lang", "de");
+    await auditPracticeState(page, "initial-loading");
     await expect(page.getByText("Loading exam…", { exact: true })).toHaveCount(
       0,
     );
@@ -2936,6 +3025,7 @@ test("Berlin localized routes announce German loading and recover from the initi
   await expect(
     page.getByRole("link", { name: "Zurück zu meinen Prüfungen" }),
   ).toBeVisible();
+  await auditPracticeState(page, "runtime-outage");
   await page.unroute(pattern);
   await page.getByRole("button", { name: "Erneut versuchen" }).click();
   await expect(
@@ -4415,4 +4505,195 @@ test("Berlin legacy fence stays unknown through takeovers and permits only an ex
   } finally {
     await partition.close();
   }
+});
+
+test("E05B synthetic accessibility audits preparation, answers, overview, save errors, retry and submission", async ({
+  page,
+  context,
+}) => {
+  const { id } = await createPracticeAssignment(page);
+  await page.goto("/anmelden");
+  await expect(
+    page.getByLabel("E-Mail-Adresse", { exact: true }),
+  ).toBeVisible();
+  await auditPracticeState(page, "login");
+  // Prove the audit detects a missing name without retaining DOM diagnostics.
+  await page.evaluate(() => {
+    const button = document.createElement("button");
+    button.dataset.e05bControl = "true";
+    document.querySelector("main").append(button);
+  });
+  try {
+    const unsafe = await accessibilitySnapshot(page);
+    expect(unsafe.violations.some((item) => item.rule === "button-name")).toBe(
+      true,
+    );
+  } finally {
+    await page.locator("[data-e05b-control]").evaluate((node) => node.remove());
+  }
+  await keyboardCandidateLogin(page);
+  await page.goto(`/candidate/exams/assignment-${id}`);
+  const state = page.getByRole("combobox", {
+    name: "Bundesland für die Übung",
+  });
+  await expect(state).toBeEnabled();
+  await auditPracticeState(page, "preparation");
+  await state.selectOption("DE-BE");
+  const prepared = apiResponse(
+    page,
+    `/exam-assignments/${id}/attempts`,
+    "POST",
+  );
+  await page
+    .getByRole("button", { name: "Übung vorbereiten", exact: true })
+    .click();
+  const attempt = (await (await prepared).json()).id;
+  await expect(
+    page.getByRole("button", { name: "Übung starten", exact: true }),
+  ).toBeEnabled();
+  await auditPracticeState(page, "ready-to-start");
+  const started = apiResponse(page, `/exam-attempts/${attempt}/start`, "POST");
+  await page
+    .getByRole("button", { name: "Übung starten", exact: true })
+    .click();
+  const runtime = await (await started).json();
+  const root = `${candidate}/exam-attempts/${attempt}`;
+  const binding =
+    runtime.runtime_plan.modules[0].sections[0].tasks[0].items[0].binding_id;
+  const main = page.locator("main[lang=de]");
+  const status = main
+    .getByRole("status")
+    .filter({ hasText: "Alle Änderungen sind vom Server bestätigt." });
+  await expect(status).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Frage 1 von 33" }),
+  ).toBeFocused();
+  await expect(
+    page.getByRole("group", { name: "Wählen Sie eine Antwort" }),
+  ).toHaveAccessibleDescription(/Antwortformat: Einfachauswahl/);
+  const timer = page.getByRole("timer", { name: /^Verbleibende Zeit:/ });
+  await expect(timer).toBeVisible();
+  await expect(timer).toHaveAttribute("aria-live", "off");
+  await auditPracticeState(page, "started-answers");
+  const overview = main
+    .locator("details")
+    .filter({ hasText: "Fragenübersicht" });
+  await overview.locator("summary").click();
+  await expect(overview.getByRole("button")).toHaveCount(33);
+  await expect(
+    overview.getByRole("button", { name: "Frage 1 Offen", exact: true }),
+  ).toHaveAttribute("aria-current", "step");
+  for (const [width, zoom] of [
+    [1280, "1"],
+    [320, "1"],
+    [640, "2"],
+  ]) {
+    await page.setViewportSize({ width, height: 900 });
+    await main.evaluate((element, value) => {
+      element.style.zoom = value;
+    }, zoom);
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
+    await auditPracticeState(page, `overview-${width}-css-zoom-${zoom}`);
+  }
+  await main.evaluate((element) => {
+    element.style.zoom = "1";
+  });
+  await page.setViewportSize({ width: 320, height: 900 });
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const answerPath = root + "/responses/" + binding;
+  const answerRoute = (url) => url.pathname === answerPath;
+  await page.route(answerRoute, async (route) => {
+    await gate;
+    await route.fulfill({
+      status: 503,
+      contentType: "application/json",
+      body: JSON.stringify({ detail: "SERVICE_UNAVAILABLE" }),
+    });
+  });
+  const requested = page.waitForRequest(
+    (request) =>
+      request.method() === "PUT" &&
+      new URL(request.url()).pathname === answerPath,
+  );
+  const failed = page.waitForResponse(
+    (response) =>
+      response.request().method() === "PUT" &&
+      new URL(response.url()).pathname === answerPath &&
+      response.status() === 503,
+  );
+  try {
+    await page.getByRole("radio").first().check();
+    await requested;
+    await expect(
+      main.getByRole("status").filter({ hasText: "Antwort wird gespeichert" }),
+    ).toBeVisible();
+    await auditPracticeState(page, "save-in-progress");
+  } finally {
+    release();
+  }
+  await failed;
+  await expect(
+    main.getByRole("button", { name: "Speicherung erneut versuchen" }),
+  ).toBeVisible();
+  await expect(
+    main
+      .getByRole("status")
+      .filter({ hasText: "Alle Änderungen sind vom Server bestätigt." }),
+  ).toHaveCount(0);
+  await auditPracticeState(page, "save-error");
+  await page.unroute(answerRoute);
+  await expect(
+    main.getByRole("button", { name: "Speicherung erneut versuchen" }),
+  ).toHaveAttribute("aria-disabled", "false");
+  const replay = apiResponse(page, answerPath, "PUT");
+  await main
+    .getByRole("button", { name: "Speicherung erneut versuchen" })
+    .click();
+  expect((await replay).status()).toBe(200);
+  await expect(status).toBeVisible();
+  await auditPracticeState(page, "retry-confirmed");
+  // Audit interruption separately from the explicit retry: reconnect can
+  // legitimately replay a queued operation automatically.
+  await context.setOffline(true);
+  try {
+    await expect(
+      main.getByRole("status").filter({ hasText: "Verbindung unterbrochen" }),
+    ).toBeVisible();
+    // Offline can still open the confirmation dialog. Audit its announced
+    // connection state without inventing a new submission-button contract.
+    await expect(
+      main.getByRole("status").filter({ hasText: "Verbindung unterbrochen" }),
+    ).toHaveAttribute("lang", "de");
+    await auditPracticeState(page, "network-interruption");
+  } finally {
+    await context.setOffline(false);
+  }
+  await expect(status).toBeVisible();
+
+  const submit = main.getByRole("button", {
+    name: "Übung abgeben",
+    exact: true,
+  });
+  await submit.click();
+  const dialog = page.getByRole("dialog", {
+    name: "Möchten Sie die Übung abgeben?",
+  });
+  await expect(dialog).toHaveAccessibleDescription(
+    /Nach der Abgabe können Sie Ihre Antworten nicht mehr ändern/,
+  );
+  await expect(
+    dialog.getByRole("button", { name: "Weiter bearbeiten" }),
+  ).toBeFocused();
+  await auditPracticeState(page, "submission-dialog");
+  await page.keyboard.press("Escape");
+  await expect(submit).toBeFocused();
+  // The actual server timer and submission contract remain untouched.
+  await auditPracticeState(page, "dialog-dismissed");
 });

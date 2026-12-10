@@ -167,6 +167,8 @@ export function RuntimeTimer({
       <h2 id="time-heading">{heading}</h2>
       <p>
         <time
+          role="timer"
+          aria-live="off"
           aria-label={label}
           dateTime={
             remainingSeconds === null ? undefined : `PT${remainingSeconds}S`

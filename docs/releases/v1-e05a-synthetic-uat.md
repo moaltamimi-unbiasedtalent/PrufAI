@@ -74,3 +74,101 @@ Copy one row per observed task:
 | | | | | | | | | | |
 
 Record confusion, assistance and unsuccessful steps as observed. Use synthetic data in screenshots or notes and keep credentials and answer-bearing captures private. Record human findings only after the authorized session.
+
+## E05B automated accessibility preflight
+
+This development follow-up adds axe-core **4.11.0**, pinned in the isolated
+`infra/browser-tool` manifest and lockfile alongside the unchanged Playwright
+1.56.1. It is not a production dependency. The Browser suite audits the full
+rendered document against the WCAG 2 A/AA, 2.1 A/AA and 2.2 AA rule tags, without
+excluding nodes or disabling individual rules. Additional checks reject duplicate
+DOM IDs and missing or ambiguous `aria-labelledby` / `aria-describedby` references.
+An intentionally unnamed synthetic button proves that the audit detects the
+`button-name` rule; the control is removed before continuing the real journey.
+
+Only fixed state names, rule identifiers, severity and counts leave the audit.
+Axe HTML, selectors, accessible names, answers, account/attempt identifiers and
+request details are not emitted. The existing private LiD Playwright project
+continues with tracing, screenshots and video disabled. Existing credential-log
+and redirect negative controls remain required.
+
+| State                        | New automated evidence; existing contracts retained                                                                                                                                                                                                                      |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| German login and preparation | Audit named inputs, state selection, preparation and ready-to-start pages on an authenticated synthetic assignment.                                                                                                                                                      |
+| Started answers              | Audit the answer group and its description references; require focus on the current question and a named countdown timer.                                                                                                                                                |
+| Overview                     | Audit all 33 question buttons and current-question semantics at desktop, 320 CSS pixels and 200% CSS zoom in a 640-pixel viewport; require no horizontal document overflow.                                                                                              |
+| Pending and failed save      | Hold the real answer request, audit pending feedback, return a synthetic 503 and audit the failure/retry control. No false confirmed status is accepted.                                                                                                                 |
+| Retry and interruption       | Require the explicit retry's HTTP 200 and confirmed feedback; separately audit German offline feedback and recovery. Reconnect may legitimately replay pending work automatically.                                                                                       |
+| Timer milestone              | Extend the existing controlled display-clock journey with an audit after the five-minute announcement; the authoritative server timer remains untouched.                                                                                                                 |
+| Submission dialog            | Audit its name/description, initial cancellation focus, Escape dismissal and restored trigger focus. Existing complete grid traversal, bypass and cancellation tests remain intact.                                                                                      |
+| Results and outage           | Extend the existing real review/release journey with withheld/available result audits, a held-result 503 and successful retry; audit initial loading and runtime outage in the existing fault-injection journey. English result/disclosure semantics remain intentional. |
+
+### E05B-01 countdown semantics: red before green
+
+The existing `<time aria-label="…">` did not expose a countdown `timer` role.
+Axe reported an incomplete `aria-prohibited-attr` check: the label was not well
+supported on `time` without a valid explicit role. A separate synthetic HTML
+probe reproduced that exact warning without participant data. The newly added
+real-service Browser assertion for a named German `timer` failed before the UI
+change because no such role was exposed.
+
+The correction adds only `role="timer"` and `aria-live="off"` to the existing
+countdown in `runtime-ux.tsx`. This component owns the rendered timer, so that
+small presentation change is outside the suggested page file but within the
+accessibility scope. No timer calculation, deadline, callback, scoring, writer,
+outbox, session, submission or release logic changes. The separate polite,
+atomic milestone region remains unchanged. This follows the
+[WAI-ARIA timer semantics](https://www.w3.org/TR/wai-aria-1.2/#timer).
+
+The same focused journey then passed twice. It requires the named timer and its
+`off` live setting, and refuses unresolved `aria-prohibited-attr` checks. The
+unsupported-name warning disappeared. Other incomplete checks are recorded for
+manual review; an automated subset PASS does not make those checks pass.
+
+### Execution boundaries and preserved observations
+
+The private local execution uses freshly owned, labelled PostgreSQL, Redis and
+guarded MinIO resources, synthetic users and generated credentials. The native
+ARM64 cache profile is recorded separately from hosted amd64 acquisition and
+security evidence. A private host adapter checks the exact cached PostgreSQL
+image while retaining the existing full-container-ID, database, label, port and
+mount guards. It is not a repository or CI change. Local resource receipts record
+cleanup and remaining owned resources. Protected editorial, incident, demo/UAT,
+production databases and live volumes are not targets.
+
+Preserved initial observations include private harness setup failures, a new-test
+reconnect/retry ordering error, and a new-test assumption that an offline submit
+trigger must be disabled. Existing behavior permits opening the confirmation
+dialog offline; this audit does not invent a new submission contract. Those
+fixture corrections are distinct from the reproduced countdown-semantics issue.
+No existing security assertion was removed and no arbitrary sleep, longer
+assertion timeout, automatic takeover or application guard relaxation was added.
+
+Local implementation verification passed 310 Web tests, ESLint, Prettier,
+TypeScript and the production build. The complete Browser suite passed **61
+journeys with zero skips**, including the new audit and existing security,
+role-boundary, writer, recovery and expiry cases. The focused corrected audit
+passed twice. The credential-log harness detected its unsafe control and retained
+zero public upload files. A read-only query of the newly owned PostgreSQL database
+confirmed one applied `0045_lid_writer_fencing` head and pgvector. Owned-resource
+cleanup receipts reported zero remaining resources.
+
+Fresh exact-head hosted results and artifact hashes are recorded separately in the
+accompanying implementation/custody report. PR-head results do not prove a future merge.
+Required integration skips remain distinct from optional general-suite skips.
+
+### Remaining human evidence and authority
+
+The modal-dialog audit can return an incomplete `color-contrast` check. Its rule
+identifier remains visible for human investigation; it is not suppressed or
+reported as verified. CSS zoom is a reflow simulation, not browser-toolbar zoom.
+Actual keyboard-only participant sessions, NVDA/VoiceOver, physical devices,
+contrast/comprehension review and browser-toolbar zoom are **NOT RUN**. H10 stays
+**OPEN**, and this automated preflight does not certify WCAG conformance.
+
+R96-01 formal disposition, PR #96/#97 review exceptions, other formal security
+findings, P1 acceptance, H10, historical review exceptions, O02 production
+verification, O03 operational verification, PR #60 P2 and E02A-S1 remain **OPEN**.
+E03A remains **BLOCKED**. Historical causes remain **UNRESOLVED**. Production
+readiness is **NO**; pilot launch is **NOT AUTHORIZED**. No reviewer appointment,
+human approval, formal closure or retrospective pre-merge review is recorded.

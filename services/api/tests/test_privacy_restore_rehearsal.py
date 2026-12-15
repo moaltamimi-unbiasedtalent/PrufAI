@@ -185,7 +185,7 @@ def test_authenticated_dump_before_restore(fault):
 
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_owned_cleanup_on_both_paths(monkeypatch, interrupted):
-    live = set()
+    live: set[str] = set()
 
     def rig(stack, image):
         def docker(kind, *args):

@@ -397,6 +397,7 @@ def inspect_state(db, fixture, requests, head):
         PrivacyPreview,
         PrivacyScope,
     )
+    from app.writing_assessment.service import canonical_checksum
     from ops_recovery import session_for
     from sqlalchemy import select, text
 
@@ -446,6 +447,21 @@ def inspect_state(db, fixture, requests, head):
             )
             status = "REVIEW_REQUIRED" if index == 1 else "REPORTED_HOLD"
             require(hold.decision["status"] == status)
+            previous = holds[index - 2].checksum if index > 1 else None
+            require(
+                hold.checksum
+                == canonical_checksum(
+                    [str(scope.id), str(scope.reviewer_id), previous, hold.decision]
+                )
+            )
+            require(
+                preview.checksum
+                == canonical_checksum(
+                    [str(case.id), str(fixture.grant), str(request.operation_id), preview.result]
+                )
+            )
+            require(preview.result["case_id"] == str(case.id))
+            require(preview.result["organisation_id"] == str(fixture.org))
             require(
                 preview.result["scope_checksum"]
                 == scope.checksum
@@ -677,10 +693,12 @@ def exercise(args, out, evidence):
             return replay(current, target_config, fixture, request, **fault)
 
         with step(evidence, "tenant_and_grant_denials"):
+            stale_policy = second.model_copy(update={"policy_pins": {}})
             for fault, status, code in (
                 ({"wrong_org": True}, 403, "PRIVACY_ACCESS_DENIED"),
                 ({"revoke": True}, 403, "PRIVACY_ACCESS_DENIED"),
                 ({"request": first}, 409, "STALE_HOLD"),
+                ({"request": stale_policy}, 409, "STALE_POLICY"),
             ):
                 try:
                     start(trusted, read_current, lambda fault=fault: authorize(**fault), callback)
@@ -691,6 +709,13 @@ def exercise(args, out, evidence):
                 require(not calls)
         with step(evidence, "stale_inputs_refused"):
             auth_restore.refused(lambda: start(None, read_current, authorize, callback))
+            for table in ("privacy_policy_drafts", "privacy_previews"):
+                altered = Reference(
+                    head, {**trusted.tables, table: "0" * 64}, trusted.status, trusted.due
+                )
+                auth_restore.refused(
+                    lambda altered=altered: start(altered, read_current, authorize, callback)
+                )
             auth_restore.refused(
                 lambda: start(
                     trusted,

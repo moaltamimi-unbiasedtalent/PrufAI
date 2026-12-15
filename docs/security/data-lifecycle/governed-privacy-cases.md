@@ -22,6 +22,8 @@ The assessment returns `NOT_DETERMINED` and legal review required. A preview wri
 
 ## Acceptance
 
+The [O06A synthetic restore rehearsal](../../operations/privacy-hold-restore-rehearsal.md) checks restored grants, cases, scopes, policy drafts, hold reviews and previews against an independent current reference. Its receipt grants no legal or operational authority.
+
 The dedicated Python job step allocates a fresh guarded PostgreSQL database and private MinIO bucket, applies the dynamic Alembic head and requires zero skipped cases. It verifies real audio and transcription provenance, exact Writing and proposal references, review, scoring and release, and denial and stale paths. The integrated Playwright runner adds one authenticated journey on the private synthetic fixture and preserves the existing suite.
 
 Open production decisions remain separate. The responsible organisation must approve its lawful bases, authority, policy and hold workflow, and confirm retention and processor obligations under the existing [P1A review contract](retention-readiness.md). For a real request, route the case to the controller's designated manual procedure. The discovery limitations do not decide that request.

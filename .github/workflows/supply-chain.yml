@@ -114,6 +114,13 @@ jobs:
           python scripts/storage-readiness/auth_restore.py "$RUNNER_TEMP/o1a-containers" --profile SYNTHETIC_TEST
           cd "$RUNNER_TEMP/o1a-containers"
           sha256sum --check auth-restore-readiness.sha256
+      - name: Reconcile synthetic privacy holds across encrypted backups
+        env:
+          PYTHONPATH: ${{ github.workspace }}/services/api
+        run: |
+          python scripts/storage-readiness/privacy_restore.py "$RUNNER_TEMP/o1a-containers" --profile SYNTHETIC_TEST
+          cd "$RUNNER_TEMP/o1a-containers"
+          sha256sum --check privacy-restore-readiness.sha256
       - name: Summarize image and binary evidence
         if: always()
         env:

@@ -80,7 +80,8 @@ jobs:
       - name: Verify MinIO ingress containment and private S3 compatibility
         run: |
           python -m pip install --upgrade "pip>=26.2,<27" "setuptools>=84.1,<85"
-          python -m pip install -e 'services/api[dev]'
+          # Rig.build_peer pins six explicitly. Newer python-dateutil no longer installs it.
+          python -m pip install -e 'services/api[dev]' 'six==1.17.0'
           bash scripts/check-supply-chain-minio.sh "$RUNNER_TEMP/o1a-containers"
       - name: Rehearse guarded storage failures and reconcile a PostgreSQL and S3 restore
         run: python scripts/storage-readiness/check.py "$RUNNER_TEMP/o1a-containers"

@@ -8,6 +8,8 @@ This rehearsal is technical evidence only. It is not a production restoration co
 
 O03 deliberately snapshots two ACTIVE target sessions and one unrelated ACTIVE session, then revokes only the target sessions in the source. Restoring that older snapshot restores target ACTIVE state and the original refresh hashes. Keeping Key A valid makes the database rollback risk visible; key rejection or token expiry must not manufacture a successful denial test.
 
+The [result-revocation restore rehearsal](result-revocation-restore-rehearsal.md) separately tests whether a historical release can authorize candidate access after withdrawal.
+
 ## Execution and quarantine
 
 `scripts/storage-readiness/auth_restore.py` creates only new owner-labelled PostgreSQL containers/volumes, private guarded MinIO and Redis using the existing helpers. It accepts no database URL, existing resource name, external backup, fixture ID or signing key. Resource labels, mount types, loopback bindings, exact database names and current database identity are checked. Python assertions, an explicit synthetic profile and a clean checkout without local `.env` files are required.

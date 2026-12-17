@@ -122,6 +122,13 @@ jobs:
           python scripts/storage-readiness/privacy_restore.py "$RUNNER_TEMP/o1a-containers" --profile SYNTHETIC_TEST
           cd "$RUNNER_TEMP/o1a-containers"
           sha256sum --check privacy-restore-readiness.sha256
+      - name: Rehearse result withholding across synthetic pre-revocation and current backups
+        env:
+          PYTHONPATH: ${{ github.workspace }}/services/api
+        run: |
+          python scripts/storage-readiness/result_restore.py "$RUNNER_TEMP/o1a-containers" --profile SYNTHETIC_TEST
+          cd "$RUNNER_TEMP/o1a-containers"
+          sha256sum --check result-restore-readiness.sha256
       - name: Summarize image and binary evidence
         if: always()
         env:

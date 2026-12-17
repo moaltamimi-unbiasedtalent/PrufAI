@@ -166,6 +166,12 @@ class RecordedAudio:
 
     def call(self, method: str, path: str, headers: dict[str, str], *, expected=200, **kwargs):
         response = self.client.request(method, path, headers=headers, **kwargs)
+        if path.endswith("/finalize") and response.status_code != expected:
+            # Keep request headers, object identifiers, response text and audio out of pytest.
+            pytest.fail(
+                f"Finalize expected HTTP {expected}, received HTTP {response.status_code}",
+                pytrace=False,
+            )
         assert response.status_code == expected, (method, path, response.status_code, response.text)
         return response.json() if response.content else None
 

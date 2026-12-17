@@ -44,6 +44,7 @@ from app.scripts.seed_demo import PLATFORM_ADMIN_EMAIL
 from app.services.organisations import OrganisationService
 from tests.alembic_helpers import repository_alembic_head
 from tests.integration_support.audio_evidence import technical_tone_wav
+from tests.integration_support.speaking_diagnostics import speaking_diagnostics
 from tests.test_recorded_audio_postgresql_minio_integration import RecordedAudio
 from tests.test_recorded_audio_postgresql_minio_integration import audio as recorded_audio_fixture
 from tests.test_speaking_human_demo_seed import assert_speaking_human_seed_preconditions
@@ -127,7 +128,9 @@ class HumanSpeaking(RecordedAudio):
     def submitted(self, *, submit=True, publish=True):
         rubric = self.publish() if publish else self.rubric()
         state = self.start()
-        asset = self.finalize(state, self.record(state))
+        recording = self.record(state)
+        with speaking_diagnostics():
+            asset = self.finalize(state, recording)
         assert asset["status"] == "READY" and asset["duration_ms"] == 1000
         assert asset["validation_provenance"]["complete_input"] is True
         self.attach(state, asset)

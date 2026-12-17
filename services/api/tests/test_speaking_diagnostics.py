@@ -1,4 +1,4 @@
-"""Private fault controls for the HUMAN_ONLY Speaking test observer."""
+"""Private fault controls for the shared Speaking test observer."""
 
 from __future__ import annotations
 
@@ -7,17 +7,21 @@ import re
 import secrets
 import signal
 import subprocess
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
 
 from app.config import Settings
 from app.speaking_audio import media
+from app.speaking_audio.api import audio_error
 from tests.integration_support import speaking_diagnostics as diagnostics
+from tests.test_human_speaking_postgresql_minio_integration import HumanSpeaking
 from tests.test_recorded_audio_postgresql_minio_integration import RecordedAudio
+from tests.test_speaking_execution_postgresql_minio_integration import SpeakingProof
 
 
 @pytest.mark.parametrize(
@@ -134,3 +138,97 @@ def test_success_does_not_log_or_replace_output(capsys: pytest.CaptureFixture[st
             assert media._run_bounded(["ffprobe", "-version"], 15) == b"synthetic"
         run.assert_called_once_with(["ffprobe", "-version"], 15)
     assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("speaker_type", [HumanSpeaking, SpeakingProof])
+@pytest.mark.parametrize(
+    ("case", "status", "result"),
+    [
+        ("pipe", 400, "pipe_deadline"),
+        ("exit", 400, "exit_deadline"),
+        ("missing", 503, "unavailable"),
+        ("invalid_metadata", 400, "error"),
+        ("success", 200, ""),
+        ("expected_negative", 400, ""),
+    ],
+)
+def test_submitted_observes_one_finalization(
+    speaker_type: type[RecordedAudio], case: str, status: int, result: str
+) -> None:
+    # Drive both real submitted paths through finalize and call, stopping before attachment.
+    class ReachedAttachment(Exception):
+        pass
+
+    canary = secrets.token_hex(24)
+    state = {"headers": {"Authorization": canary, "Cookie": canary}}
+    recording = {"recording_session_id": canary}
+    speaker: Any = object.__new__(speaker_type)
+    speaker.start = Mock(return_value=state)
+    speaker.publish = Mock()
+    speaker.record = Mock(return_value=recording)
+    speaker.attach = Mock(side_effect=ReachedAttachment)
+
+    def decode(*args: object) -> bytes:
+        if case == "success":
+            return b"{}"
+        if case == "missing":
+            raise media.AudioMediaError("AUDIO.MEDIA_VALIDATOR_UNAVAILABLE")
+        if case == "exit":
+            raise media.AudioMediaError("AUDIO.MEDIA_VALIDATION_TIMEOUT") from (
+                subprocess.TimeoutExpired(canary, 15, stderr=canary.encode())
+            )
+        if case == "pipe":
+            raise media.AudioMediaError("AUDIO.MEDIA_VALIDATION_TIMEOUT")
+        raise media.AudioMediaError("AUDIO.INVALID_STREAM_METADATA")
+
+    def request(*args: object, **kwargs: object) -> SimpleNamespace:
+        try:
+            media._run_bounded(["ffprobe", "-show_entries", canary], 15)
+        except media.AudioMediaError as exc:
+            code = audio_error(exc).status_code
+        else:
+            code = 200
+        return SimpleNamespace(
+            status_code=code,
+            text=canary,
+            content=b"{}",
+            json=lambda: {
+                "status": "READY",
+                "duration_ms": 1000,
+                "validation_provenance": {"complete_input": True},
+            },
+        )
+
+    speaker.client = Mock(request=Mock(side_effect=request))
+    captured = io.StringIO()
+    message = ""
+    with (
+        redirect_stdout(captured),
+        redirect_stderr(captured),
+        patch.object(media, "_run_bounded", side_effect=decode) as bounded,
+        patch.object(diagnostics, "_Processes", wraps=diagnostics._Processes) as observer,
+    ):
+        if case == "success":
+            with pytest.raises(ReachedAttachment):
+                speaker.submitted()
+        elif case == "expected_negative":
+            speaker.finalize(state, recording, expected=status)
+        else:
+            with pytest.raises(pytest.fail.Exception) as failure:
+                speaker.submitted()
+            message = str(failure.value)
+            assert not failure.value.pytrace
+        assert media._run_bounded is bounded and vars(media)["subprocess"] is subprocess
+    output = captured.getvalue()
+    leaked = canary in output + message
+    assert not leaked
+    assert speaker.client.request.call_count == bounded.call_count == 1
+    assert message == (f"Finalize expected HTTP 200, received HTTP {status}" if result else "")
+    if result:
+        match = re.fullmatch(
+            rf"SPEAKING_MEDIA \| phase=metadata result={result} ms=(\d+)\n", output
+        )
+        assert match and int(match[1]) <= 120_000
+    else:
+        assert not output
+    assert observer.call_count == 1

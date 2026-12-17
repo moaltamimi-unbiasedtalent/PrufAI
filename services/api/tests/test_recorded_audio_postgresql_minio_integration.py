@@ -60,6 +60,7 @@ from app.services.organisations import OrganisationService
 from app.speaking_audio.media import MAX_INSPECTION_OUTPUT, validate_recorded_media
 from tests.alembic_helpers import repository_alembic_head
 from tests.integration_support.audio_evidence import technical_encoded_audio, technical_tone_wav
+from tests.integration_support.speaking_diagnostics import speaking_diagnostics
 from tests.test_audio_demo_seed import assert_audio_seed_preconditions
 
 REQUIRED = (
@@ -218,13 +219,20 @@ class RecordedAudio:
         )
 
     def finalize(self, state, recording, *, content=None, expected=200, mime="audio/wav"):
-        return self.call(
-            "POST",
-            "/api/v1/candidate/audio-recordings/" + recording["recording_session_id"] + "/finalize",
-            {**state["headers"], "Content-Type": mime, "X-Filename": "original-technical-tone.wav"},
-            expected=expected,
-            content=technical_tone_wav() if content is None else content,
-        )
+        with speaking_diagnostics():
+            return self.call(
+                "POST",
+                "/api/v1/candidate/audio-recordings/"
+                + recording["recording_session_id"]
+                + "/finalize",
+                {
+                    **state["headers"],
+                    "Content-Type": mime,
+                    "X-Filename": "original-technical-tone.wav",
+                },
+                expected=expected,
+                content=technical_tone_wav() if content is None else content,
+            )
 
     def attach(
         self,

@@ -128,9 +128,16 @@ class SpeakingProof(RecordedAudio):
             content=content,
             mime="audio/webm;codecs=opus" if webm else "audio/wav",
         )
-        assert (
-            asset["status"] == "READY" and asset["validation_provenance"]["complete_input"] is True
-        )
+        # Assertion rewriting can expose rejected response values in CI and JUnit.
+        if (
+            not isinstance(asset, dict)
+            or asset.get("status") != "READY"
+            or not isinstance(asset.get("media_asset_id"), str)
+            or not asset["media_asset_id"].strip()
+            or not isinstance(asset.get("validation_provenance"), dict)
+            or asset["validation_provenance"].get("complete_input") is not True
+        ):
+            pytest.fail("Finalize response validation failed", pytrace=False)
         self.attach(state, asset)
         before = self.evidence(state)
         self.call("GET", state["path"], state["headers"])

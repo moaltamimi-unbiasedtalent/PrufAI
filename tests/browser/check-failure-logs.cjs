@@ -92,6 +92,13 @@ function verify(root) {
 
 let root;
 try {
+  const replay = spawnSync(process.execPath, [
+    path.join(__dirname, "check-lid-replay-diagnostics.cjs"),
+  ]);
+  if (replay.status !== 0 || replay.stdout.length || replay.stderr.length) {
+    throw new Error("replay_diagnostic_check_failed");
+  }
+  console.log("LID_REPLAY_REDACTION_CHECK = PASS");
   root = mkdtempSync(path.join(os.tmpdir(), "prufai-failure-log-"));
   console.log("FAILURE_LOG_SECRET_CHECK = PASS (" + verify(root) + ")");
   console.log("ENROLLMENT_REDIRECT_CHECK = PASS (5 status codes, 10 redirect denials, 10 same-origin checks, 0 second-origin requests)");

@@ -1,4 +1,6 @@
 const { execFileSync } = require("node:child_process");
+const { isDeepStrictEqual } = require("node:util");
+const { watchReplay, confirmReplay } = require("./lid-replay-diagnostics.cjs");
 const { randomUUID } = require("node:crypto");
 const { candidateMutationHeaders } = require("./writer-fixture.cjs");
 const { test, expect } = require("@playwright/test");
@@ -2136,11 +2138,16 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
       ...wait,
     });
 
+  const generation = (request) =>
+    request.headers()["x-prufai-writer-generation"];
+  const witness = {};
+  let originalGeneration;
   let original;
   let committed;
   let commitStatus;
   await page.route(path, async (route) => {
     original = route.request().postDataJSON();
+    originalGeneration = generation(route.request());
     const response = await callUpstream(route);
     committed = await response.json();
     commitStatus = response.status();
@@ -2149,6 +2156,10 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
   await tabTo(page, answers.first());
   await page.keyboard.press("Space");
   await expect.poll(() => commitStatus, wait).toBe(200);
+  expect(
+    typeof original.client_operation_id === "string" &&
+      original.client_operation_id.length > 0,
+  ).toBe(true);
   expect(original.expected_revision).toBe(0);
   expect(committed.revision).toBe(1);
   await expect(retry).toBeEnabled();
@@ -2178,6 +2189,12 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
     { confirmed, saving },
   );
 
+  await page.addInitScript(watchReplay, {
+    attempt,
+    operation: original.client_operation_id,
+    root,
+    responsePath,
+  });
   let releaseReplay;
   const replayHeld = new Promise((resolve) => {
     releaseReplay = resolve;
@@ -2209,15 +2226,24 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
       replayResponse,
       pendingProbe,
     ]);
-    expect(request.postDataJSON()).toEqual(original);
-    expect(response.status()).toBe(200);
-    expect(await response.json()).toEqual(committed);
+    const body = request.postDataJSON();
+    witness.operationEqual =
+      body.client_operation_id === original.client_operation_id;
+    witness.revisionEqual =
+      body.expected_revision === original.expected_revision;
+    witness.bodyEqual = isDeepStrictEqual(body, original);
+    if (originalGeneration && generation(request))
+      witness.generationEqual = generation(request) === originalGeneration;
+    witness.http = response.status();
+    expect(witness.bodyEqual).toBe(true);
+    expect(witness.http).toBe(200);
+    expect(isDeepStrictEqual(await response.json(), committed)).toBe(true);
   } finally {
     releaseReplay();
     await page.unroute(path);
   }
   await expect(page).toHaveURL(new RegExp(attempt + "$"));
-  await saved();
+  await confirmReplay(saved, page, witness);
   await expect(revision(1)).toBeVisible();
   await expect(answers.first()).toBeChecked();
 

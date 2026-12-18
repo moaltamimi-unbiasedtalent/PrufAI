@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import secrets
 import signal
 import subprocess
-from contextlib import redirect_stderr, redirect_stdout
+import sys
+import uuid
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
+from xml.etree import ElementTree
 
+import httpx
 import pytest
+from _pytest import junitxml
+from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.speaking_audio import media
@@ -232,3 +239,129 @@ def test_submitted_observes_one_finalization(
     else:
         assert not output
     assert observer.call_count == 1
+
+
+_FINALIZE_FAILURES = {
+    "http": "Finalize expected HTTP 200, received HTTP 400",
+    "transport": "Finalize request failed",
+    "short": "Finalize request failed",
+    "long": "Finalize request failed",
+    "application": "Finalize request failed",
+    "truncated": "Finalize response decoding failed",
+}
+
+
+@pytest.mark.parametrize("speaker_type", [HumanSpeaking, SpeakingProof])
+@pytest.mark.parametrize("case", _FINALIZE_FAILURES)
+def _forced_finalize_failure(speaker_type: type[RecordedAudio], case: str) -> None:
+    # Only collected in the private child. Use the actual ASGI transport so that
+    # pytest sees the request scope, including the headers, on a regression.
+    marker = os.environ["SYNTHETIC_MARKER"]
+    bearer = (
+        marker
+        if case == "short"
+        else f"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.{marker}{'x' * 260}.{marker}"
+    )
+    recording = os.environ["SYNTHETIC_RECORDING"]
+
+    async def endpoint(scope: Any, receive: Any, send: Any) -> None:
+        if case in {"short", "long"}:
+            raise httpx.ReadError("synthetic transport failure")
+        if case == "transport":
+            raise httpx.ReadError(marker)
+        if case == "application":
+            raise RuntimeError(marker)
+        body = f'{{"recording_session_id":"{recording}","detail":"{marker}"'
+        status = 400 if case == "http" else 200
+        await send({"type": "http.response.start", "status": status, "headers": []})
+        await send({"type": "http.response.body", "body": body.encode()})
+
+    speaker: Any = object.__new__(speaker_type)
+    speaker.client = TestClient(endpoint)
+    speaker.start = Mock(return_value={"headers": {"Authorization": f"Bearer {bearer}"}})
+    speaker.publish = Mock()
+    speaker.record = Mock(return_value={"recording_session_id": recording})
+    original = media._run_bounded
+    with patch.object(diagnostics, "_Processes", wraps=diagnostics._Processes) as observer:
+        try:
+            speaker.submitted()
+        except pytest.fail.Exception as exc:
+            assert not exc.pytrace and exc.__cause__ is None and exc.__context__ is None
+            raise
+        finally:
+            assert observer.call_count == 1
+            assert media._run_bounded is original and vars(media)["subprocess"] is subprocess
+
+
+def _check_private_reports() -> None:
+    # The child has no service settings. Never return captured output to the parent.
+    marker, recording = secrets.token_hex(7), str(uuid.uuid4())
+    os.environ.update(SYNTHETIC_MARKER=marker, SYNTHETIC_RECORDING=recording)
+
+    def exposed(text: str) -> bool:
+        private = (marker, recording[:8], "RIFF", "original-technical-tone.wav")
+        return any(value in text for value in private)
+
+    assert exposed(f"Authorization: Bearer {marker}") and exposed(recording)
+    console, errors, xml = io.StringIO(), io.StringIO(), io.StringIO()
+    # Keep even the deliberately failing JUnit report out of the filesystem.
+    with (
+        redirect_stdout(console),
+        redirect_stderr(errors),
+        patch.object(junitxml, "open", return_value=nullcontext(xml), create=True) as writer,
+    ):
+        code = pytest.main(["-p", "no:cacheprovider", "-vv", "--junitxml=private.xml", "probe.py"])
+    writer.assert_called_once()
+    assert code == pytest.ExitCode.TESTS_FAILED
+    assert not any(exposed(stream.getvalue()) for stream in (console, errors, xml))
+    tests = ElementTree.fromstring(xml.getvalue()).findall(".//testcase")
+    expected = {
+        f"test_finalize[{case}-{speaker.__name__}]": message
+        for speaker in (HumanSpeaking, SpeakingProof)
+        for case, message in _FINALIZE_FAILURES.items()
+    }
+    assert len(tests) == len(expected)
+    for test in tests:
+        failure = test.find("failure")
+        assert failure is not None
+        message = expected.pop(test.attrib["name"])
+        assert failure.text == message and message in console.getvalue()
+    assert not expected
+    assert console.getvalue().splitlines().count("SPEAKING_MEDIA") == len(tests)
+
+
+def test_verbose_finalize_failures_are_private(tmp_path: Path) -> None:
+    (tmp_path / "probe.py").write_text(
+        "from tests.test_speaking_diagnostics import _forced_finalize_failure as test_finalize\n"
+    )
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "from tests.test_speaking_diagnostics import _check_private_reports;"
+            "_check_private_reports()",
+        ],
+        cwd=tmp_path,
+        env={
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "ENVIRONMENT": "test",
+            "CI": "true",
+            "GITHUB_ACTIONS": "true",
+        },
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=60,
+    )
+    assert child.returncode == 0
+    assert not (tmp_path / "private.xml").exists()
+
+
+@pytest.mark.parametrize("control", [pytest.fail, pytest.skip, pytest.exit])
+def test_finalize_preserves_pytest_control_flow(control: Any) -> None:
+    client = Mock()
+    client.request.side_effect = control.Exception("control")
+    with pytest.raises(control.Exception) as caught:
+        RecordedAudio.call(Mock(client=client), "POST", "/test/finalize", {})
+    assert caught.value is client.request.side_effect

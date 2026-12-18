@@ -50,19 +50,19 @@ function verify(root) {
     PRUFAI_FAILURE_LOG_SENTINELS: JSON.stringify(secrets),
   };
   for (const key of ["DEBUG", "DEBUG_FILE", "PWDEBUG", "NODE_DEBUG", "NODE_DEBUG_NATIVE"]) delete env[key];
-  const args = [cli, "test", "--config", config, "--project", "enrollment"];
+  const args = [cli, "test", "--config", config];
   const run = (extraEnv, ...flags) => spawnSync(process.execPath, [...args, ...flags], {
     cwd: root, env: { ...env, ...extraEnv }, timeout: 90_000, maxBuffer: 2 * 1024 * 1024,
   });
 
   // Run the original unsafe call as a negative control. Pipes are private, and
   // neither child output nor any secret is ever forwarded to the parent reporter.
-  const unsafe = run({ PRUFAI_FAILURE_LOG_UNSAFE_CONTROL: "1" }, "--grep", "connection failure");
+  const unsafe = run({ PRUFAI_FAILURE_LOG_UNSAFE_CONTROL: "1" }, "--project=enrollment", "--grep", "connection failure");
   if (unsafe.status !== 1 || !unsafe.stdout?.includes(secrets.access) ||
       !unsafe.stdout.includes(secrets.refresh)) {
     throw new Error("negative_control_not_detected");
   }
-  const safe = run({ PRUFAI_FAILURE_LOG_UNSAFE_CONTROL: "0" });
+  const safe = run({ PRUFAI_FAILURE_LOG_UNSAFE_CONTROL: "0" }, "--project=enrollment");
   if (!safe.stdout || !safe.stderr || contains(safe.stdout, secrets) || contains(safe.stderr, secrets)) {
     throw new Error("secret_detected_in_reporter_output");
   }
@@ -76,8 +76,7 @@ function verify(root) {
     throw new Error("redirect_regression_failed");
   }
   const publicFiles = files(uploads);
-  // This run contains only enrollment tests. Even an opaque archive here is
-  // a boundary failure, because its compressed contents could hide a sentinel.
+  // Even an opaque archive here could hide a sentinel.
   if (publicFiles.length !== 0) throw new Error("enrollment_output_in_upload_directory");
   const privateFiles = files(capture);
   if (privateFiles.some((file) => !/[/\\](?:error-context\.md|\.last-run\.json)$/.test(file))) {
@@ -87,6 +86,36 @@ function verify(root) {
       readFileSync(file).includes(secrets.form))) {
     throw new Error("private_form_snapshot_not_observed");
   }
+
+  // Keep the actual list reporter in a private child. A short, random
+  // prefix remains detectable even in a truncated parser excerpt.
+  copyFileSync(path.join(__dirname, "lid-replay-failure-fixture.cjs"),
+    path.join(root, "standards-technical-lid-practice.spec.cjs"));
+  const marker = "Q" + randomUUID().slice(0, 8);
+  const replay = (unsafe) => run({
+    PRUFAI_REPLAY_HELPER: path.join(__dirname, "lid-replay-diagnostics.cjs"),
+    PRUFAI_REPLAY_MARKER: marker,
+    PRUFAI_REPLAY_UNSAFE: unsafe,
+  }, "--project=lid-practice");
+  const exposed = replay("1");
+  if (exposed.status !== 1 || !exposed.stdout?.includes(marker)) {
+    throw new Error("unsafe_replay_control_not_detected");
+  }
+  const protectedRun = replay("0");
+  const messages = ["LiD replay response unreadable", "LiD replay request unreadable",
+    "LiD persisted answer differs", "LiD retry differs",
+    "LiD original confirmation assertion", "LiD closed page assertion"];
+  if (protectedRun.status !== 1 || !protectedRun.stdout || !protectedRun.stderr ||
+      !/^\s*6 failed(?:\s|$)/m.test(protectedRun.stdout.toString()) ||
+      !messages.every((message) => protectedRun.stdout.includes("Error: " + message)) ||
+      [protectedRun.stdout, protectedRun.stderr].some((stream) =>
+        stream.includes(marker) || contains(stream, secrets) || stream.includes("Test timeout"))) {
+    throw new Error("replay_reporter_check_failed");
+  }
+  if (files(uploads).length || files(capture).some((file) => readFileSync(file).includes(marker))) {
+    throw new Error("replay_output_retained");
+  }
+  console.log("LID_REPLAY_REPORTER_CHECK = PASS (6 expected failures, 1 unsafe control detected, 0 upload files)");
   return `${cases.length} expected failures, 1 unsafe control detected, ${privateFiles.length} private diagnostic files, ${publicFiles.length} upload files`;
 }
 
@@ -94,7 +123,7 @@ let root;
 try {
   const replay = spawnSync(process.execPath, [
     path.join(__dirname, "check-lid-replay-diagnostics.cjs"),
-  ]);
+  ], { timeout: 10_000 });
   if (replay.status !== 0 || replay.stdout.length || replay.stderr.length) {
     throw new Error("replay_diagnostic_check_failed");
   }

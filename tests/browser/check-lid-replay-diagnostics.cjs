@@ -1,6 +1,10 @@
 const assert = require("node:assert/strict");
 const { randomUUID } = require("node:crypto");
-const { confirmReplay } = require("./lid-replay-diagnostics.cjs");
+const {
+  confirmReplay,
+  readReplayRequest,
+  readReplayResponse,
+} = require("./lid-replay-diagnostics.cjs");
 
 // The parent requires empty stdout and stderr. Even the deliberately unsafe
 // control and any failed comparisons stay in this process's private memory.
@@ -55,6 +59,52 @@ async function check() {
   }
   await run(async () => ({}), {}, hostile);
 
+  // Neither synchronous throws nor a promise that never settles may win
+  // over the saved-state assertion. Release late work only after it returns.
+  const stuck = Promise.withResolvers();
+  let emissions = 0;
+  const count = () => emissions++;
+  await run(() => stuck.promise, {}, count);
+  stuck.resolve(unsafe);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(emissions, 0);
+  let cancellation;
+  await run(
+    async () => ({}),
+    {},
+    (_, signal) => {
+      cancellation = signal;
+      return new Promise(() => {});
+    },
+  );
+  assert(cancellation.aborted);
+  await run(
+    () => {
+      throw new Error(canary);
+    },
+    {},
+    count,
+  );
+  await run(
+    async () => ({}),
+    {},
+    () => {
+      throw new Error(canary);
+    },
+  );
+  await assert.rejects(
+    confirmReplay(fail, { evaluate: count }, {}, count, performance.now()),
+    (error) => error === original,
+  );
+  assert.equal(emissions, 0);
+
+  const unsafeError = () => {
+    throw new Error(canary, { cause: unsafe });
+  };
+  const clean = (error) => !("cause" in error) && !exposed(error.stack);
+  assert.throws(() => readReplayRequest({ postDataJSON: unsafeError }), clean);
+  await assert.rejects(readReplayResponse({ json: unsafeError }), clean);
+
   assert.equal(lines.length, 8);
   const [late, aborted, ...unknown] = lines.map((line) => {
     assert(!exposed(line));
@@ -76,6 +126,14 @@ async function check() {
     assert(Object.values(record).every((item) => item === "UNKNOWN"));
 }
 
-check().catch(() => {
-  process.exitCode = 1;
-});
+// A pending promise by itself does not keep Node alive. Require completion
+// even if a diagnostic regresses to waiting on an unsettled promise.
+process.exitCode = 1;
+check().then(
+  () => {
+    process.exitCode = 0;
+  },
+  () => {
+    /* Keep child diagnostics private. */
+  },
+);

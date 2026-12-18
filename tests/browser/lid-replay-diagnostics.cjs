@@ -1,3 +1,35 @@
+const { isDeepStrictEqual } = require("node:util");
+
+// Playwright prints parser excerpts and comparison diffs to the job log even
+// when trace and screenshot uploads are disabled.
+function readReplayRequest(request) {
+  try {
+    const body = request.postDataJSON();
+    if (body && typeof body === "object" && !Array.isArray(body)) return body;
+  } catch {
+    // Drop the parser error, including its cause.
+  }
+  throw new Error("LiD replay request unreadable");
+}
+
+async function readReplayResponse(response) {
+  try {
+    const body = await response.json();
+    if (body && typeof body === "object" && !Array.isArray(body)) return body;
+  } catch {
+    // Never forward parser excerpts or transport diagnostics.
+  }
+  throw new Error("LiD replay response unreadable");
+}
+
+function replayEqual(actual, expected) {
+  try {
+    return isDeepStrictEqual(actual, expected);
+  } catch {
+    throw new Error("LiD replay comparison unavailable");
+  }
+}
+
 // Test page only. Observe the app's calls, returning the original requests,
 // promises and callback results. Never open a database or request another lock.
 function watchReplay({ attempt, operation, root, responsePath }) {
@@ -201,18 +233,46 @@ function diagnostic(facts, witness) {
   );
 }
 
-async function confirmReplay(saved, page, witness, emit = console.log) {
+async function confirmReplay(
+  saved,
+  page,
+  witness,
+  emit = (line) => console.log(line),
+  deadline = Infinity,
+) {
   try {
     await saved();
   } catch (assertion) {
+    // Reserve time to report the original error. A stalled renderer must
+    // neither consume the whole journey nor emit after this handler returns.
+    const budget = Math.min(250, deadline - performance.now() - 250);
+    if (budget <= 0) throw assertion;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer;
     try {
-      const facts = await page.evaluate(snapshot).catch(() => ({}));
-      await emit(diagnostic(facts, witness));
+      const expired = new Promise((resolve) => {
+        timer = setTimeout(resolve, budget);
+      });
+      const collect = async () => {
+        const facts = await page.evaluate(snapshot).catch(() => ({}));
+        if (!signal.aborted) await emit(diagnostic(facts, witness), signal);
+      };
+      await Promise.race([collect(), expired]);
     } catch {
       // Unavailable diagnostics must never replace the original assertion.
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
     }
     throw assertion;
   }
 }
 
-module.exports = { watchReplay, confirmReplay };
+module.exports = {
+  watchReplay,
+  confirmReplay,
+  readReplayRequest,
+  readReplayResponse,
+  replayEqual,
+};

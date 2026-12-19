@@ -1,4 +1,11 @@
 const { execFileSync } = require("node:child_process");
+const {
+  watchReplay,
+  confirmReplay,
+  readReplayRequest,
+  readReplayResponse,
+  replayEqual,
+} = require("./lid-replay-diagnostics.cjs");
 const { randomUUID } = require("node:crypto");
 const { candidateMutationHeaders } = require("./writer-fixture.cjs");
 const { test, expect } = require("@playwright/test");
@@ -2090,6 +2097,7 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
   page,
   context,
 }) => {
+  const deadline = performance.now() + test.info().timeout;
   const { id, org } = await createPracticeAssignment(page);
   await page.setViewportSize({ width: 320, height: 830 });
   await expect(page.locator("body")).toBeVisible();
@@ -2123,7 +2131,7 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
     new URL(request.url()).pathname === responsePath;
   const matchesOperation = (operation) => (request) =>
     answerWrite(request) &&
-    request.postDataJSON().client_operation_id ===
+    readReplayRequest(request).client_operation_id ===
       operation.client_operation_id;
   const observeWriteResult = (operation) =>
     page.waitForResponse(
@@ -2136,21 +2144,30 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
       ...wait,
     });
 
+  const generation = (request) =>
+    request.headers()["x-prufai-writer-generation"];
+  const witness = {};
+  let originalGeneration;
   let original;
   let committed;
   let commitStatus;
   await page.route(path, async (route) => {
-    original = route.request().postDataJSON();
+    original = readReplayRequest(route.request());
+    originalGeneration = generation(route.request());
     const response = await callUpstream(route);
-    committed = await response.json();
+    committed = await readReplayResponse(response);
     commitStatus = response.status();
     await route.abort("connectionfailed");
   });
   await tabTo(page, answers.first());
   await page.keyboard.press("Space");
   await expect.poll(() => commitStatus, wait).toBe(200);
-  expect(original.expected_revision).toBe(0);
-  expect(committed.revision).toBe(1);
+  expect(
+    typeof original.client_operation_id === "string" &&
+      original.client_operation_id.length > 0,
+  ).toBe(true);
+  expect(original.expected_revision === 0).toBe(true);
+  expect(committed.revision === 1).toBe(true);
   await expect(retry).toBeEnabled();
   await expect(saveMessage("Speicherung nicht bestätigt")).toBeVisible();
   await expect(revision(0)).toBeVisible();
@@ -2178,6 +2195,12 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
     { confirmed, saving },
   );
 
+  await page.addInitScript(watchReplay, {
+    attempt,
+    operation: original.client_operation_id,
+    root,
+    responsePath,
+  });
   let releaseReplay;
   const replayHeld = new Promise((resolve) => {
     releaseReplay = resolve;
@@ -2209,15 +2232,27 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
       replayResponse,
       pendingProbe,
     ]);
-    expect(request.postDataJSON()).toEqual(original);
-    expect(response.status()).toBe(200);
-    expect(await response.json()).toEqual(committed);
+    const body = readReplayRequest(request);
+    witness.operationEqual =
+      body.client_operation_id === original.client_operation_id;
+    witness.revisionEqual =
+      body.expected_revision === original.expected_revision;
+    witness.bodyEqual = replayEqual(body, original);
+    if (originalGeneration && generation(request))
+      witness.generationEqual = generation(request) === originalGeneration;
+    witness.http = response.status();
+    expect(witness.bodyEqual).toBe(true);
+    expect(witness.generationEqual).toBe(true);
+    expect(witness.http).toBe(200);
+    expect(replayEqual(await readReplayResponse(response), committed)).toBe(
+      true,
+    );
   } finally {
     releaseReplay();
     await page.unroute(path);
   }
-  await expect(page).toHaveURL(new RegExp(attempt + "$"));
-  await saved();
+  await expect.poll(() => page.url().endsWith(attempt)).toBe(true);
+  await confirmReplay(saved, page, witness, undefined, deadline);
   await expect(revision(1)).toBeVisible();
   await expect(answers.first()).toBeChecked();
 
@@ -2242,9 +2277,11 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
     headers: scoped(owner, org),
   });
   expect(persisted.status()).toBe(200);
-  expect((await persisted.json()).responses).toEqual([
-    { binding_id: first.binding_id, revision: 1, payload: committed.payload },
-  ]);
+  expect(
+    replayEqual((await readReplayResponse(persisted)).responses, [
+      { binding_id: first.binding_id, revision: 1, payload: committed.payload },
+    ]),
+  ).toBe(true);
   await expect(revision(1)).toBeVisible();
   await expect(answers.first()).toBeChecked();
 
@@ -2254,7 +2291,7 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
   let forward = false;
   await page.route(path, async (route) => {
     if (!forward) {
-      dropped ??= route.request().postDataJSON();
+      dropped ??= readReplayRequest(route.request());
       await route.abort("connectionfailed");
     } else {
       await route.continue();
@@ -2264,12 +2301,12 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
     await answers.first().focus();
     await page.keyboard.press("ArrowDown");
     await expect(retry).toBeEnabled();
-    expect(dropped.expected_revision).toBe(1);
+    expect(dropped.expected_revision === 1).toBe(true);
     const [failedReplay] = await Promise.all([
       observeWriteFailure(dropped),
       page.reload(),
     ]);
-    expect(failedReplay.postDataJSON()).toEqual(dropped);
+    expect(replayEqual(readReplayRequest(failedReplay), dropped)).toBe(true);
     await expect(saveMessage("Speicherung nicht bestätigt")).toBeVisible();
     await expect(saveMessage(confirmed)).toHaveCount(0);
     await expect(revision(1)).toBeVisible();
@@ -2297,9 +2334,13 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
       observeWriteResult(dropped),
       page.keyboard.press("Enter"),
     ]);
-    expect(manualResponse.request().postDataJSON()).toEqual(dropped);
+    expect(
+      replayEqual(readReplayRequest(manualResponse.request()), dropped),
+    ).toBe(true);
     expect(manualResponse.status()).toBe(200);
-    expect((await manualResponse.json()).revision).toBe(2);
+    expect((await readReplayResponse(manualResponse)).revision === 2).toBe(
+      true,
+    );
     await saved();
     await expect(revision(2)).toBeVisible();
     await expect(answers.nth(1)).toBeChecked();
@@ -2439,7 +2480,7 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
     headers,
   });
   expect(repeated.status()).toBe(200);
-  const submitted = await repeated.json();
+  const submitted = await readReplayResponse(repeated);
   expect(submitted.status === "SUBMITTED" && submitted.id === attempt).toBe(
     true,
   );
@@ -2447,12 +2488,12 @@ test("narrow keyboard Berlin practice recovers lost acknowledgements and resolve
     headers,
   });
   expect(ending.status()).toBe(200);
-  const responses = (await ending.json()).responses;
-  expect(responses.length).toBe(2);
+  const responses = (await readReplayResponse(ending)).responses;
+  expect(Array.isArray(responses) && responses.length === 2).toBe(true);
   expect(
     responses.find((answer) => answer.binding_id === second.binding_id)
-      ?.revision,
-  ).toBe(1);
+      ?.revision === 1,
+  ).toBe(true);
   const result = await privateRequest(
     page,
     "GET",

@@ -6,6 +6,7 @@ const {
   readReplayResponse,
   replayEqual,
 } = require("./lid-replay-diagnostics.cjs");
+const { watchCandidateTitle } = require("./candidate-title.cjs");
 const { randomUUID } = require("node:crypto");
 const { candidateMutationHeaders } = require("./writer-fixture.cjs");
 const { test, expect } = require("@playwright/test");
@@ -800,6 +801,7 @@ test("LiD Standards, institution and candidate run the real Berlin practice jour
     });
     try {
       await login(candidatePage, candidateEmail);
+      const checkTitle = await watchCandidateTitle(candidatePage);
       const pending = apiResponse(
         candidatePage,
         `/exam-attempts/${attemptId}/lid-practice-result`,
@@ -818,6 +820,7 @@ test("LiD Standards, institution and candidate run the real Berlin practice jour
       );
       await expect(result).not.toContainText("answers correct");
       await auditPracticeState(candidatePage, "result-withheld");
+      await checkTitle();
       await logout(candidatePage);
     } finally {
       await candidatePage.close();
@@ -896,6 +899,7 @@ test("LiD Standards, institution and candidate run the real Berlin practice jour
       attempt_id: attemptId,
       classification: "PRACTICE",
     });
+    const checkTitle = await watchCandidateTitle(page);
     const preview = apiResponse(
       page,
       `/exam-attempts/${attemptId}/lid-practice-result`,
@@ -925,6 +929,7 @@ test("LiD Standards, institution and candidate run the real Berlin practice jour
     await expect(section).toContainText("15 of 33 answers correct");
     await expect(section).toHaveAttribute("lang", "en");
     await auditPracticeState(page, "result-available");
+    await checkTitle();
     const resultPath = `${candidate}/exam-attempts/${attemptId}/lid-practice-result`;
     const resultRoute = (url) => url.pathname === resultPath;
     await page.route(resultRoute, (route) =>
@@ -4580,6 +4585,7 @@ test("E05B synthetic accessibility audits preparation, answers, overview, save e
   await expect(state).toBeEnabled();
   await auditPracticeState(page, "preparation");
   await state.selectOption("DE-BE");
+  const checkTitle = await watchCandidateTitle(page);
   const prepared = apiResponse(
     page,
     `/exam-assignments/${id}/attempts`,
@@ -4593,6 +4599,7 @@ test("E05B synthetic accessibility audits preparation, answers, overview, save e
     page.getByRole("button", { name: "Übung starten", exact: true }),
   ).toBeEnabled();
   await auditPracticeState(page, "ready-to-start");
+  await checkTitle();
   const started = apiResponse(page, `/exam-attempts/${attempt}/start`, "POST");
   await page
     .getByRole("button", { name: "Übung starten", exact: true })

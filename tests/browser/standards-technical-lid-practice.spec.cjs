@@ -6,6 +6,7 @@ const {
   readReplayResponse,
   replayEqual,
 } = require("./lid-replay-diagnostics.cjs");
+const { checkTitleControls } = require("./candidate-title-controls.cjs");
 const { watchCandidateTitle } = require("./candidate-title.cjs");
 const { randomUUID } = require("node:crypto");
 const { candidateMutationHeaders } = require("./writer-fixture.cjs");
@@ -801,15 +802,19 @@ test("LiD Standards, institution and candidate run the real Berlin practice jour
     });
     try {
       await login(candidatePage, candidateEmail);
-      const checkTitle = await watchCandidateTitle(candidatePage);
+      const submittedLink = candidatePage
+        .getByRole("article", { name: title })
+        .getByRole("link", { name: /View submitted state/ });
+      const checkTitle = await watchCandidateTitle(
+        candidatePage,
+        submittedLink,
+        { attemptId },
+      );
       const pending = apiResponse(
         candidatePage,
         `/exam-attempts/${attemptId}/lid-practice-result`,
       );
-      await candidatePage
-        .getByRole("article", { name: title })
-        .getByRole("link", { name: /View submitted state/ })
-        .click();
+      await submittedLink.click();
       expect((await pending).status()).toBe(404);
       const result = candidatePage.getByRole("region", {
         name: "LiD practice result",
@@ -899,15 +904,17 @@ test("LiD Standards, institution and candidate run the real Berlin practice jour
       attempt_id: attemptId,
       classification: "PRACTICE",
     });
-    const checkTitle = await watchCandidateTitle(page);
+    const submittedLink = page
+      .getByRole("article", { name: title })
+      .getByRole("link", { name: /View submitted state/ });
+    const checkTitle = await watchCandidateTitle(page, submittedLink, {
+      attemptId,
+    });
     const preview = apiResponse(
       page,
       `/exam-attempts/${attemptId}/lid-practice-result`,
     );
-    await page
-      .getByRole("article", { name: title })
-      .getByRole("link", { name: /View submitted state/ })
-      .click();
+    await submittedLink.click();
     const response = await preview;
     expect(response.status()).toBe(200);
     const result = await response.json();
@@ -4553,6 +4560,12 @@ test("Berlin legacy fence stays unknown through takeovers and permits only an ex
   }
 });
 
+test("E05B title evidence requires the intended consumed Flight and continuous document title", async ({
+  page,
+}) => {
+  await checkTitleControls(page);
+});
+
 test("E05B synthetic accessibility audits preparation, answers, overview, save errors, retry and submission", async ({
   page,
   context,
@@ -4585,21 +4598,25 @@ test("E05B synthetic accessibility audits preparation, answers, overview, save e
   await expect(state).toBeEnabled();
   await auditPracticeState(page, "preparation");
   await state.selectOption("DE-BE");
-  const checkTitle = await watchCandidateTitle(page);
+  const prepareButton = page.getByRole("button", {
+    name: "Übung vorbereiten",
+    exact: true,
+  });
+  const checkTitle = await watchCandidateTitle(page, prepareButton, {
+    assignmentId: id,
+  });
   const prepared = apiResponse(
     page,
     `/exam-assignments/${id}/attempts`,
     "POST",
   );
-  await page
-    .getByRole("button", { name: "Übung vorbereiten", exact: true })
-    .click();
+  await prepareButton.click();
   const attempt = (await (await prepared).json()).id;
   await expect(
     page.getByRole("button", { name: "Übung starten", exact: true }),
   ).toBeEnabled();
   await auditPracticeState(page, "ready-to-start");
-  await checkTitle();
+  await checkTitle(attempt);
   const started = apiResponse(page, `/exam-attempts/${attempt}/start`, "POST");
   await page
     .getByRole("button", { name: "Übung starten", exact: true })

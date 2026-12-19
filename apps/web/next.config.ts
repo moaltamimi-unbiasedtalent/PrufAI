@@ -2,6 +2,8 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
+  // Keep the outgoing document title until the next route's metadata is ready.
+  htmlLimitedBots: /.*/,
   async generateBuildId() {
     return process.env.PRUFAI_RELEASE_BUILD_ID ?? null;
   },

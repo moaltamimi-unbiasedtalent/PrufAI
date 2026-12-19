@@ -129,8 +129,17 @@ class HumanSpeaking(RecordedAudio):
         state = self.start()
         recording = self.record(state)
         asset = self.finalize(state, recording)
-        assert asset["status"] == "READY" and asset["duration_ms"] == 1000
-        assert asset["validation_provenance"]["complete_input"] is True
+        # Assertion rewriting can expose rejected response values in CI and JUnit.
+        if (
+            not isinstance(asset, dict)
+            or asset.get("status") != "READY"
+            or asset.get("duration_ms") != 1000
+            or not isinstance(asset.get("media_asset_id"), str)
+            or not asset["media_asset_id"].strip()
+            or not isinstance(asset.get("validation_provenance"), dict)
+            or asset["validation_provenance"].get("complete_input") is not True
+        ):
+            pytest.fail("Finalize response validation failed", pytrace=False)
         self.attach(state, asset)
         if submit:
             self.call("POST", state["path"] + "/submit", state["headers"])

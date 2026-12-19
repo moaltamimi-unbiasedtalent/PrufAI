@@ -166,15 +166,33 @@ class RecordedAudio:
         return headers
 
     def call(self, method: str, path: str, headers: dict[str, str], *, expected=200, **kwargs):
-        response = self.client.request(method, path, headers=headers, **kwargs)
-        if path.endswith("/finalize") and response.status_code != expected:
-            # Keep request headers, object identifiers, response text and audio out of pytest.
-            pytest.fail(
-                f"Finalize expected HTTP {expected}, received HTTP {response.status_code}",
-                pytrace=False,
+        if not path.endswith("/finalize"):
+            response = self.client.request(method, path, headers=headers, **kwargs)
+            assert response.status_code == expected, (
+                method,
+                path,
+                response.status_code,
+                response.text,
             )
-        assert response.status_code == expected, (method, path, response.status_code, response.text)
-        return response.json() if response.content else None
+            return response.json() if response.content else None
+
+        # TestClient can propagate arbitrary application exceptions. Fail outside the
+        # handler so pytest and JUnit cannot render the original request or body.
+        stage = "request"
+        try:
+            response = self.client.request(method, path, headers=headers, **kwargs)
+            if response.status_code != expected:
+                pytest.fail(
+                    f"Finalize expected HTTP {expected}, received HTTP {response.status_code}",
+                    pytrace=False,
+                )
+            stage = "response decoding"
+            return response.json() if response.content else None
+        except pytest.exit.Exception:
+            raise
+        except Exception:
+            failure = f"Finalize {stage} failed"
+        pytest.fail(failure, pytrace=False)
 
     def start(self, index: int = 0) -> dict[str, Any]:
         admin = self.login("admin@demo.prufai.local")

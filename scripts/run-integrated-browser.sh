@@ -39,12 +39,9 @@ cleanup() {
   fi
   printf '%s\n' "$summary" >&3
   if [[ "$status" != 0 && -n "$upload_dir" ]]; then
-    mkdir -p -- "$upload_dir"
-    # Never select an existing file or follow a stale summary symlink.
-    [[ ! -L "$upload_dir" && ! -e "$upload_dir/summary.txt" && ! -L "$upload_dir/summary.txt" ]]
-    (set -C; printf '%s\n' "$summary" >"$upload_dir/summary.txt")
-    if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-      echo 'summary=ready' >>"$GITHUB_OUTPUT"
+    # EXIT traps cannot rely on errexit or noclobber to refuse unsafe paths.
+    if ! python3 -I -S scripts/stage-browser-summary.py "$upload_dir" <<<"$summary"; then
+      exit "$status"
     fi
   fi
   exit "$status"

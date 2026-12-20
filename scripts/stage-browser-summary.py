@@ -5,10 +5,11 @@ import secrets
 import stat
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 SUMMARY = "summary.txt"
+MAX_SUMMARY_BYTES = 1024 * 1024
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 NEW_FILE = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK
 
@@ -40,8 +41,10 @@ def directory(path: Path, *, create: bool) -> Iterator[int]:
         os.close(fd)
 
 
-def stage(path: Path, data: bytes) -> tuple[os.stat_result, os.stat_result]:
-    if not path.name or not data:
+def stage(
+    path: Path, data: bytes, handles: ExitStack
+) -> tuple[os.stat_result, os.stat_result, int]:
+    if not path.name or not data or len(data) > MAX_SUMMARY_BYTES:
         raise ValueError
     with directory(path, create=True) as parent:
         original = os.fstat(parent)
@@ -61,6 +64,10 @@ def stage(path: Path, data: bytes) -> tuple[os.stat_result, os.stat_result]:
                 if os.write(fd, data) != len(data) or os.pread(fd, len(data) + 1, 0) != data:
                     raise OSError
                 written = os.fstat(fd)
+                # Pin the original inode through publication. Never reopen a
+                # potentially substituted device, symlink or named pipe.
+                pinned = os.dup(fd)
+                handles.callback(os.close, pinned)
             finally:
                 os.close(fd)
             with directory(path, create=False) as checked:
@@ -72,26 +79,28 @@ def stage(path: Path, data: bytes) -> tuple[os.stat_result, os.stat_result]:
         finally:
             os.unlink(temporary, dir_fd=parent)
 
-        return original, written
+        return original, written, pinned
 
 
-def verify(path: Path, original: os.stat_result, written: os.stat_result) -> None:
+def verify(path: Path, original: os.stat_result, written: os.stat_result) -> os.stat_result:
     with directory(path, create=False) as current:
         final = os.stat(SUMMARY, dir_fd=current, follow_symlinks=False)
         if (
             not os.path.samestat(original, os.fstat(current))
             or not os.path.samestat(written, final)
+            or not stat.S_ISREG(final.st_mode)
             or final.st_nlink != 1
             or final.st_size != written.st_size
             or final.st_mtime_ns != written.st_mtime_ns
         ):
             raise ValueError
+        return final
 
 
-def publish(path: Path, data: bytes, output: str) -> None:
-    original, written = stage(path, data)
+@contextmanager
+def command_output(output: str, written: os.stat_result) -> Iterator[int | None]:
     if not output:
-        verify(path, original, written)
+        yield None
         return
     # The runner supplies an append-only command file. Never block on a FIFO,
     # redirect a flag through a symlink, or append it to the summary itself.
@@ -107,16 +116,37 @@ def publish(path: Path, data: bytes, output: str) -> None:
                 or os.path.samestat(written, info)
             ):
                 raise ValueError
-            verify(path, original, written)
-            flag = b"summary=ready\n"
-            if os.write(fd, flag) != len(flag):
-                raise OSError
+            yield fd
         finally:
             os.close(fd)
 
 
+def publish(path: Path, data: bytes, output: str) -> None:
+    with ExitStack() as handles:
+        original, written, pinned = stage(path, data, handles)
+        with command_output(output, written) as fd:
+            linked = verify(path, original, written)
+            if os.pread(pinned, len(data) + 1, 0) != data:
+                raise OSError
+            handles.close()
+            # Linking changes ctime. Compare the two post-link snapshots
+            # around the bounded read and checked close, including the path.
+            if verify(path, original, written).st_ctime_ns != linked.st_ctime_ns:
+                raise ValueError
+            # The runner must protect this path from other writers from
+            # the last check through consumption by the separate upload step.
+            if fd is not None:
+                flag = b"summary=ready\n"
+                if os.write(fd, flag) != len(flag):
+                    raise OSError
+
+
 if __name__ == "__main__":
     try:
-        publish(Path(sys.argv[1]), sys.stdin.buffer.read(), os.environ.get("GITHUB_OUTPUT", ""))
+        publish(
+            Path(sys.argv[1]),
+            sys.stdin.buffer.read(MAX_SUMMARY_BYTES + 1),
+            os.environ.get("GITHUB_OUTPUT", ""),
+        )
     except (OSError, ValueError):
         sys.exit(1)

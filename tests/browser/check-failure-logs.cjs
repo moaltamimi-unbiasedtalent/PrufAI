@@ -33,6 +33,11 @@ const stagingFault = `
 import os, runpy, stat, sys
 fault = os.environ["CASE"]
 write, close, link, open_fd = os.write, os.close, os.link, os.open
+pread, inspect = os.pread, os.stat
+summary = os.path.join(sys.argv[-1], "summary.txt")
+replacement = os.environ["PROBE"] + ".replacement"
+reads = 0
+checked_fd = None
 def acquire(name, flags, *args, **kwargs):
     fd = open_fd(name, flags, *args, **kwargs)
     if fault == "late-swap" and flags & os.O_APPEND:
@@ -51,7 +56,40 @@ def publish(*args, **kwargs):
     link(*args, **kwargs)
     if fault == "replace":
         hit()
-        os.replace(os.environ["PROBE"] + ".replacement", os.path.join(sys.argv[1], "summary.txt"))
+        os.replace(replacement, summary)
+    if fault == "same-metadata":
+        before = inspect(summary)
+        with open(summary, "r+b") as f:
+            f.write(b"!" * before.st_size)
+        os.utime(summary, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = inspect(summary)
+        if os.path.samestat(before, after) and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns:
+            hit()
+def read(fd, length, offset):
+    global reads, checked_fd
+    data = pread(fd, length, offset)
+    reads += 1
+    if fault == "after-readback" and reads == 1:
+        if os.pwrite(fd, b"!" * len(data), 0) == len(data):
+            hit()
+    if reads == 2:
+        checked_fd = fd
+        if fault == "after-final-read":
+            os.replace(replacement, summary)
+            hit()
+        if fault == "final-short":
+            hit()
+            return data[:-1]
+        if fault == "final-read-error":
+            hit()
+            raise OSError("private")
+    return data
+def snapshot(name, *args, **kwargs):
+    info = inspect(name, *args, **kwargs)
+    if fault == "after-snapshot" and name == "summary.txt" and os.path.exists(replacement):
+        os.replace(replacement, summary)
+        hit()
+    return info
 def put(fd, data):
     if fault == "write":
         hit()
@@ -64,7 +102,7 @@ def finish(fd):
     regular = stat.S_ISREG(os.fstat(fd).st_mode)
     close(fd)
     if regular:
-        if fault == "close":
+        if fault == "close" or (fault == "final-close" and fd == checked_fd):
             hit()
             raise OSError("private")
         if fault == "swap":
@@ -72,6 +110,7 @@ def finish(fd):
             os.rename(sys.argv[1], sys.argv[1] + ".original")
             os.mkdir(sys.argv[1])
 os.write, os.close, os.link, os.open = put, finish, publish, acquire
+os.pread, os.stat = read, snapshot
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 `;
@@ -101,7 +140,11 @@ function verifyDestinations(root, runner, raw) {
     }
     source "$1"
   `;
-  const faults = ["write", "short", "close", "swap", "late-stale", "replace", "late-swap"];
+  const faults = [
+    "write", "short", "close", "swap", "late-stale", "replace", "late-swap",
+    "after-readback", "same-metadata", "after-snapshot", "after-final-read",
+    "final-short", "final-read-error", "final-close",
+  ];
   const modes = [
     "fresh", "existing-dir", "stale", "hardlink", "symlink", "dangling", "folder",
     "dirlink", "broken-dirlink", "ancestor", "fifo", "fifo-link", "fifo-alone",
@@ -128,7 +171,8 @@ function verifyDestinations(root, runner, raw) {
       if (mode === "symlink") symlinkSync(stale, summary);
       if (mode === "dangling") symlinkSync(stale + ".absent", summary);
       if (mode === "folder") mkdirSync(summary);
-      if (mode === "replace") writeFileSync(probe + ".replacement", raw);
+      const replace = ["replace", "after-snapshot", "after-final-read"].includes(mode);
+      if (replace) writeFileSync(probe + ".replacement", raw);
       if (mode === "output-link") symlinkSync(stale, output);
       if (mode === "output-pipe" && spawnSync("mkfifo", [output]).status !== 0) {
         throw new Error("output_pipe_fixture_failed");
@@ -171,7 +215,9 @@ function verifyDestinations(root, runner, raw) {
         }
         if (faults.includes(mode) !== existsSync(probe + ".hit") ||
             (mode === "late-stale" && readFileSync(summary, "utf8") !== "late") ||
-            (mode === "replace" && readFileSync(summary, "utf8") !== raw) ||
+            (replace && readFileSync(summary, "utf8") !== raw) ||
+            (["after-readback", "same-metadata"].includes(mode) &&
+              readFileSync(summary, "utf8") !== "!".repeat(expected.length)) ||
             (["write", "short", "close", "swap"].includes(mode) && readdirSync(dir).length)) {
           throw new Error("staging_fault_not_contained");
         }

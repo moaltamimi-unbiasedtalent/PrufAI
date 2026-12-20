@@ -270,6 +270,7 @@ async function confirmReplay(
 }
 
 module.exports = {
+  diagnostic,
   watchReplay,
   confirmReplay,
   readReplayRequest,

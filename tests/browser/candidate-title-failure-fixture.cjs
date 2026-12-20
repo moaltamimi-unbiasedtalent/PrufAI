@@ -2,12 +2,12 @@
 const { test } = require("@playwright/test");
 const { watchCandidateTitle } = require(process.env.PRUFAI_TITLE_HELPER);
 const marker = process.env.PRUFAI_TITLE_MARKER;
+const { access, response, form } = JSON.parse(
+  process.env.PRUFAI_FAILURE_LOG_SENTINELS,
+);
 test.use({ trace: "off", screenshot: "off", video: "off" });
 
 function fault() {
-  const { access, response, form } = JSON.parse(
-    process.env.PRUFAI_FAILURE_LOG_SENTINELS,
-  );
   throw new Error(
     "Protocol error " + marker + " " + [access, response, form].join(" "),
   );
@@ -32,7 +32,10 @@ if (process.env.PRUFAI_TITLE_UNSAFE === "1") {
           new URL(route.request().url()).pathname === "/"
             ? {
                 contentType: "text/html;charset=utf-8",
-                body: "<!doctype html><title>PrüfAI Platform</title><button>Start</button>",
+                body: `<!doctype html><title>PrüfAI Platform</title>
+                  <p>Candidate ${form}</p>
+                  <a href="/candidate/exams/de-${marker}">View submitted state</a>
+                  <button>Start</button>`,
               }
             : {
                 contentType: "text/x-component",
@@ -44,7 +47,12 @@ if (process.env.PRUFAI_TITLE_UNSAFE === "1") {
         ),
       );
       await page.goto("/");
-      const action = page.getByRole("button");
+      const submitted = page.getByRole("link", {
+        name: "View submitted state",
+      });
+      await submitted.waitFor({ state: "visible" });
+      await page.getByText("Candidate " + form).waitFor({ state: "visible" });
+      const action = stage === "setup" ? submitted : page.getByRole("button");
       const arm = page.evaluateHandle.bind(page);
       page.evaluateHandle = async (fn, input) => {
         if (stage === "setup") fault();

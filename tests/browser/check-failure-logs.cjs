@@ -1,6 +1,6 @@
 const { spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { mkdtempSync, mkdirSync, readFileSync, readdirSync, copyFileSync, rmSync, writeFileSync } = require("node:fs");
+const { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, copyFileSync, rmSync, writeFileSync } = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
@@ -24,6 +24,67 @@ function files(directory) {
     .map((entry) => path.join(entry.parentPath, entry.name));
 }
 
+function verifyContainment(root, checked, secrets, marker, unexpected) {
+  // Exercise the real launcher traps in a private child. Stop at the first
+  // Python preflight, before creating any services or contacting a database.
+  const runner = path.resolve(__dirname, "../../scripts/run-integrated-browser.sh");
+  const raw = "GET /exam-attempts/" + marker + " HTTP/1.1\n" +
+    "Protocol error " + JSON.stringify(secrets) + "\n";
+  const script = `
+    python3() {
+      printf '%s' "$PRUFAI_E2E_ARTIFACT_DIR" >"$PROBE"
+      for file in api.log web.log error-context.md; do
+        printf '%s' "$PRIVATE_LOG" >"$PRUFAI_E2E_ARTIFACT_DIR/$file"
+      done
+      printf '%s' "$PRIVATE_LOG" >&2
+      if [[ "$SIGNAL" != FAIL ]]; then kill -s "$SIGNAL" "$$"; fi
+      return 1
+    }
+    source "$1"
+  `;
+  for (const [signal, status] of [["FAIL", 1], ["INT", 130], ["TERM", 143]]) {
+    const dir = path.join(root, signal);
+    const probe = dir + ".probe";
+    const output = dir + ".output";
+    const child = spawnSync("bash", ["-c", script, "probe", runner], {
+      env: {
+        PATH: process.env.PATH, DATABASE_URL: "postgresql+psycopg://invalid",
+        PRUFAI_BROWSER_TOOL_DIR: root, PRUFAI_E2E_ARTIFACT_DIR: dir,
+        PRIVATE_LOG: raw, PROBE: probe, SIGNAL: signal, GITHUB_OUTPUT: output,
+      },
+      timeout: 10_000,
+    });
+    const expected = "BROWSER_PREFLIGHT = " + (status === 1 ? "FAIL" : "INTERRUPTED") + "\n";
+    if (child.status !== status || child.stdout.toString() !== expected || child.stderr.length ||
+        existsSync(readFileSync(probe, "utf8")) || readFileSync(output, "utf8") !== "summary=ready\n" ||
+        files(dir).length !== 1 || readFileSync(path.join(dir, "summary.txt"), "utf8") !== expected) {
+      throw new Error("private_launcher_cleanup_failed");
+    }
+  }
+
+  // Include the real eight-fault reporter, a raw log, and hostile fields in
+  // an otherwise valid replay diagnostic. Only fixed categories may survive.
+  const file = path.join(root, "untrusted.log");
+  writeFileSync(file, Buffer.concat([checked.stdout, checked.stderr, Buffer.from(
+    "\n" + raw + "Error: reset_replay_check unexpected_redirect (308)\n" +
+    "Error: LiD replay request unreadable\nLID_REPLAY_DIAGNOSTIC = " +
+    JSON.stringify({ save: "FAILED", writer: marker, ...secrets }) + "\n",
+  )]));
+  if (!unexpected(readFileSync(file))) throw new Error("private_control_not_detected");
+  const safe = spawnSync(process.execPath, [
+    path.join(__dirname, "browser-evidence.cjs"), "journeys", "1", file,
+  ]);
+  if (safe.status !== 0 || safe.stderr.length || unexpected(safe.stdout) ||
+      !safe.stdout.includes("reset_replay_check unexpected_redirect") ||
+      !safe.stdout.includes("LiD replay request unreadable") ||
+      !safe.stdout.includes('"save":"FAILED"') || !safe.stdout.includes('"writer":"UNKNOWN"') ||
+      !["setup", "observation", "accessibility", "cleanup"].every((category) =>
+        safe.stdout.includes("Candidate title " + category + " unavailable"))) {
+    throw new Error("private_projection_failed");
+  }
+  console.log("BROWSER_EVIDENCE_CHECK = PASS (private logs, fixed categories, failure and signal cleanup)");
+}
+
 function verify(root) {
   const cli = process.argv[2];
   if (!cli) throw new Error("playwright_cli_missing");
@@ -38,7 +99,10 @@ function verify(root) {
   writeFileSync(config, `module.exports = {
     ...require(${JSON.stringify(path.join(__dirname, "playwright.config.cjs"))}),
     testDir: __dirname, timeout: 20_000
-  };\n`, { mode: 0o600 });
+  };
+  // Preserve the private enrollment form-snapshot control in this child only.
+  if (process.env.PRUFAI_FAILURE_LOG_UNSAFE_CONTROL !== undefined) delete process.env.PLAYWRIGHT_NO_COPY_PROMPT;
+  `, { mode: 0o600 });
   copyFileSync(path.join(__dirname, "failure-log-fixture.cjs"), path.join(root, "pilot-enrollment.spec.cjs"));
   const env = {
     ...process.env,
@@ -50,6 +114,7 @@ function verify(root) {
     PRUFAI_FAILURE_LOG_SENTINELS: JSON.stringify(secrets),
   };
   for (const key of ["DEBUG", "DEBUG_FILE", "PWDEBUG", "NODE_DEBUG", "NODE_DEBUG_NATIVE"]) delete env[key];
+  delete env.PRUFAI_FAILURE_LOG_UNSAFE_CONTROL;
   const args = [cli, "test", "--config", config];
   const run = (extraEnv, ...flags) => spawnSync(process.execPath, [...args, ...flags], {
     cwd: root, env: { ...env, ...extraEnv }, timeout: 90_000, maxBuffer: 2 * 1024 * 1024,
@@ -145,9 +210,10 @@ function verify(root) {
       unexpected(checked.stdout) || unexpected(checked.stderr) ||
       categories.join(" ") !== "setup observation accessibility accessibility accessibility cleanup cleanup cleanup" ||
       files(uploads).length || files(titleCapture).some((file) =>
-        !/[/\\](?:error-context\.md|\.last-run\.json)$/.test(file) || unexpected(readFileSync(file)))) {
+        path.basename(file) !== ".last-run.json" || unexpected(readFileSync(file)))) {
     throw new Error("title_reporter_check_failed");
   }
+  verifyContainment(root, checked, secrets, titleMarker, unexpected);
   console.log("CANDIDATE_TITLE_REPORTER_CHECK = PASS (8 expected failures, 1 unsafe control detected, 0 upload files)");
   return `${cases.length} expected failures, 1 unsafe control detected, ${privateFiles.length} private diagnostic files, ${publicFiles.length} upload files`;
 }

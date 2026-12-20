@@ -128,6 +128,7 @@ jobs:
           NODE_PATH: ${{ runner.temp }}/prufai-browser-tool/node_modules
         run: node tests/browser/check-failure-logs.cjs "$NODE_PATH/@playwright/test/cli.js"
       - name: Real three-application browser acceptance
+        id: integrated
         env:
           DATABASE_URL: postgresql+psycopg://prufai:prufai_ci@localhost:5432/prufai_browser
           PRUFAI_DISPOSABLE_DATABASE: prufai_browser
@@ -146,13 +147,11 @@ jobs:
           OBJECT_STORAGE_SECURE: "0"
         run: bash scripts/run-integrated-browser.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: failure()
+        if: failure() && steps.integrated.outputs.summary == 'ready'
         with:
           name: integrated-browser-evidence
-          path: |
-            ${{ runner.temp }}/prufai-browser-evidence
-            !${{ runner.temp }}/prufai-browser-evidence/results/**/pilot-enrollment-*/**
-            !${{ runner.temp }}/prufai-browser-evidence/results/**/standards-technical-lid-pract*/**
+          path: ${{ runner.temp }}/prufai-browser-evidence/summary.txt
+          if-no-files-found: error
           retention-days: 7
       - name: Stop browser MinIO
         if: always()

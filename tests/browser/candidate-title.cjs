@@ -2,9 +2,8 @@ const { expect } = require("@playwright/test");
 
 // Arm on the titled outgoing page. A late successful axe snapshot cannot
 // erase an earlier untitled commit. Keep Flight bytes in the browser.
-async function watchCandidateTitle(page, action, target) {
-  const trigger = await action.elementHandle();
-  const observation = await page.evaluateHandle(
+function arm(page, trigger, target) {
+  return page.evaluateHandle(
     ({ trigger, attemptId, assignmentId }) => {
       const expected = "PrüfAI Platform";
       function named(doc) {
@@ -37,6 +36,38 @@ async function watchCandidateTitle(page, action, target) {
       const path = (id) => "/candidate/exams/de-" + id;
       const creation =
         "/api/v1/candidate/exam-assignments/" + assignmentId + "/attempts";
+      let creations = 0;
+      let flights = 0;
+
+      function routerRequest(url, headers) {
+        if (url.searchParams.size !== 1 || !url.searchParams.has("_rsc"))
+          return false;
+        try {
+          const state = JSON.parse(
+            decodeURIComponent(headers.get("next-router-state-tree")),
+          );
+          return Array.isArray(state) && state.length >= 2;
+        } catch {
+          return false;
+        }
+      }
+
+      // The pinned router returns a Flight model row with React elements.
+      // A data property called "title" is not a document title element.
+      function titleRow(row) {
+        if (!/^[0-9a-f]+:/.test(row) || !row.includes('"title"')) return false;
+        const title = (node) =>
+          Array.isArray(node) &&
+          node[0] === "$" &&
+          node[1] === "title" &&
+          node[3]?.children === expected;
+        try {
+          const model = JSON.parse(row.slice(row.indexOf(":") + 1));
+          return title(model) || (Array.isArray(model) && model.some(title));
+        } catch {
+          return false;
+        }
+      }
 
       // Install only in the trusted activation, before the React click handler.
       // The creation response supplies the new target before router.replace.
@@ -55,27 +86,31 @@ async function watchCandidateTitle(page, action, target) {
         const creating =
           sameOrigin &&
           assignmentId &&
-          !attemptId &&
           method === "POST" &&
-          url.pathname === creation;
+          url.pathname === creation &&
+          !url.search;
         const flight =
           sameOrigin &&
           attemptId &&
           method === "GET" &&
           url.pathname === path(attemptId) &&
-          url.searchParams.has("_rsc") &&
           headers.get("rsc") === "1" &&
+          routerRequest(url, headers) &&
           !headers.has("next-router-prefetch") &&
           !headers.has("next-router-segment-prefetch") &&
           !["purpose", "sec-purpose"].some((key) =>
-            headers.get(key)?.includes("prefetch"),
+            headers.get(key)?.toLowerCase().includes("prefetch"),
           );
+        // Reserve at dispatch, before awaiting either response. Keep observing
+        // even after a split. Identical eligible readers are ambiguous.
+        if ((creating && ++creations > 1) || (flight && ++flights > 1))
+          return original.call(this, input, init);
         const response = await original.call(this, input, init);
         if (
           (!creating && !flight) ||
           !response.ok ||
           response.redirected ||
-          new URL(response.url).pathname !== url.pathname
+          response.url !== url.href
         )
           return response;
         if (creating) {
@@ -101,17 +136,20 @@ async function watchCandidateTitle(page, action, target) {
           const row = decoder.decode(
             bytes.subarray(offset, end < 0 ? bytes.length : end),
           );
-          if (row.includes('"title"') && row.includes(expected)) break;
+          if (titleRow(row)) break;
           if (end < 0) return response;
           offset = end + 1;
         }
         if (!offset || offset === bytes.length || evidence.split)
           return response;
         evidence.split = true;
-        window.fetch = original;
         let sent = false;
+        let cancelled = false;
         const body = new ReadableStream(
           {
+            cancel() {
+              cancelled = true;
+            },
             async pull(controller) {
               if (!sent) {
                 sent = true;
@@ -123,6 +161,7 @@ async function watchCandidateTitle(page, action, target) {
               evidence.consumed = true;
               for (let frame = 0; frame < 4; frame++) {
                 await new Promise(requestAnimationFrame);
+                if (cancelled) return;
                 sample();
               }
               controller.enqueue(bytes.subarray(offset));
@@ -143,42 +182,84 @@ async function watchCandidateTitle(page, action, target) {
         sample();
         return {
           ...evidence,
+          unique: flights === 1 && creations === (assignmentId ? 1 : 0),
           target:
             Boolean(expectedId) &&
             attemptId === expectedId &&
+            !location.search &&
             location.pathname === path(expectedId),
         };
       };
     },
     { trigger, ...target },
   );
-  await trigger.dispose();
+}
+
+// Playwright prints raw transport errors and their causes. Expose only fixed
+// categories and never let cleanup mask the first failure.
+async function watchCandidateTitle(page, action, target) {
+  let trigger, observation;
+  try {
+    trigger = await action.elementHandle();
+    observation = await arm(page, trigger, target);
+  } catch {
+    try {
+      await trigger?.dispose();
+    } catch {
+      // Preserve the setup failure.
+    }
+    throw new Error("Candidate title setup unavailable");
+  }
 
   return async (expectedId = target.attemptId) => {
-    const result = await observation
-      .evaluate((finish, id) => finish(id), expectedId)
-      .catch(() => {
-        throw new Error("Candidate title observation unavailable");
-      })
-      .finally(() => observation.dispose());
-    expect(result, "Candidate title continuity (redacted)").toEqual({
-      detectsMissing: true,
-      continuous: true,
-      split: true,
-      consumed: true,
-      released: true,
-      target: true,
-    });
-    const session = await page.context().newCDPSession(page);
+    let session,
+      complete = false;
     try {
-      await session.send("Accessibility.enable");
-      const { node } = await session.send("Accessibility.getRootAXNode");
-      expect(
-        node.name?.value === "PrüfAI Platform",
-        "Named document root",
-      ).toBe(true);
+      let result;
+      try {
+        result = await observation.evaluate(
+          (finish, id) => finish(id),
+          expectedId,
+        );
+      } catch {
+        // Try to disarm the page even if the handle call failed.
+        try {
+          await page.evaluate((finish) => finish(), observation);
+        } catch {
+          // A closed page or context cannot be accessed.
+        }
+        throw new Error("Candidate title observation unavailable");
+      }
+      expect(result, "Candidate title continuity (redacted)").toEqual({
+        detectsMissing: true,
+        continuous: true,
+        split: true,
+        consumed: true,
+        released: true,
+        unique: true,
+        target: true,
+      });
+      let named;
+      try {
+        session = await page.context().newCDPSession(page);
+        await session.send("Accessibility.enable");
+        const { node } = await session.send("Accessibility.getRootAXNode");
+        named = node.name?.value === "PrüfAI Platform";
+      } catch {
+        throw new Error("Candidate title accessibility unavailable");
+      }
+      expect(named, "Named document root").toBe(true);
+      complete = true;
     } finally {
-      await session.detach();
+      const cleanup = await Promise.allSettled(
+        [
+          async () => session?.detach(),
+          async () => observation.dispose(),
+          async () => trigger.dispose(),
+        ].map((release) => release()),
+      );
+      if (complete && cleanup.some((item) => item.status === "rejected"))
+        throw new Error("Candidate title cleanup unavailable");
     }
   };
 }

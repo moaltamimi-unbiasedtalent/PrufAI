@@ -3,8 +3,13 @@ const { watchCandidateTitle } = require("./candidate-title.cjs");
 
 // Synthetic, same-origin document. No candidate, authentication or live API.
 async function checkTitleControls(page) {
-  const prefix = '0:["Übung 📝"]\n';
-  const tail = '1:["title","PrüfAI Platform"]\n';
+  const prefix = '0:["Übung 📝"]\r\n';
+  const tail = '1:[["$","title","0",{"children":"PrüfAI Platform"}]]\n';
+  const router = {
+    RSC: "1",
+    "Next-Router-State-Tree": encodeURIComponent(JSON.stringify(["", {}])),
+  };
+  let flightBody;
   await page.route("**/*", (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === "/")
@@ -16,7 +21,7 @@ async function checkTitleControls(page) {
       return route.fulfill({ json: { id: "created" } });
     return route.fulfill({
       contentType: "text/x-component",
-      body: url.searchParams.has("empty") ? prefix : prefix + tail,
+      body: flightBody,
     });
   });
   for (const mode of [
@@ -28,8 +33,19 @@ async function checkTitleControls(page) {
     "wrong-creation",
     "no-flight",
     "no-row",
+    "data-only",
+    "no-router-state",
+    "extra-query",
+    "compete-query",
+    "compete-no-state",
+    "compete-identical",
+    "compete-unread",
+    "compete-prefix-only",
+    "compete-cancel",
+    "late-duplicate",
     "unread",
     "prefix-only",
+    "cancel-pending",
     "missing",
     "incorrect",
     "duplicate-head",
@@ -37,7 +53,29 @@ async function checkTitleControls(page) {
     "replace-head",
     "intact",
   ]) {
+    flightBody = prefix + tail;
+    if (mode === "no-row" || mode === "prefetch-empty") flightBody = prefix;
+    if (mode === "data-only")
+      flightBody = prefix + '1:{"title":"PrüfAI Platform"}\n';
     await page.goto("/");
+    // Keep the first response in flight until the other reader has drained.
+    // Install below the helper so even identical requests are distinguishable.
+    await page.evaluate((competing) => {
+      if (competing) {
+        const original = window.fetch;
+        const gate = Promise.withResolvers();
+        window.releaseFirst = gate.resolve;
+        let first = true;
+        window.fetch = async (...args) => {
+          const held = first;
+          first = false;
+          const response = await original(...args);
+          if (held) await gate.promise;
+          return response;
+        };
+      }
+      window.originalFetch = window.fetch;
+    }, mode.startsWith("compete-"));
     const button = page.getByRole("button");
     const prepare = mode === "wrong-creation";
     const finish = await watchCandidateTitle(
@@ -46,18 +84,21 @@ async function checkTitleControls(page) {
       prepare ? { assignmentId: "fixture" } : { attemptId: "target" },
     );
     if (["before-click", "early-target", "intact"].includes(mode)) {
-      await page.evaluate(async (early) => {
-        const path = early ? "target" : "other";
-        const response = await fetch(
-          "/candidate/exams/de-" + path + "?_rsc=a",
-          { headers: { RSC: "1" } },
-        );
-        for await (const chunk of response.body) void chunk;
-      }, mode === "early-target");
+      await page.evaluate(
+        async ({ early, router }) => {
+          const path = early ? "target" : "other";
+          const response = await fetch(
+            "/candidate/exams/de-" + path + "?_rsc=a",
+            { headers: router },
+          );
+          for await (const chunk of response.body) void chunk;
+        },
+        { early: mode === "early-target", router },
+      );
     }
     await button.click();
     const integrity = await page.evaluate(
-      async ({ mode, prefix, tail }) => {
+      async ({ mode, prefix, tail, router }) => {
         const frame = () => new Promise(requestAnimationFrame);
         const target = "/candidate/exams/de-target";
         if (mode === "wrong-creation")
@@ -68,14 +109,42 @@ async function checkTitleControls(page) {
         if (!["before-click", "early-target", "no-flight"].includes(mode)) {
           const path =
             mode === "wrong-attempt" ? "/candidate/exams/de-other" : target;
-          const empty = mode === "no-row" || mode === "prefetch-empty";
-          const headers = { RSC: "1" };
+          const headers = mode === "no-router-state" ? { RSC: "1" } : router;
           if (mode.startsWith("prefetch"))
             headers["Next-Router-Prefetch"] = "1";
-          const url = path + "?_rsc=b" + (empty ? "&empty" : "");
-          const response = await fetch(url, { headers });
-          if (mode === "unread" || mode === "prefix-only") {
-            if (mode === "prefix-only") await response.body.getReader().read();
+          const url =
+            path + "?_rsc=b" + (mode === "extra-query" ? "&other=1" : "");
+          const intended = fetch(url, { headers });
+          if (mode.startsWith("compete-")) {
+            try {
+              const other = await fetch(
+                mode === "compete-query" ? url + "&other=1" : url,
+                {
+                  headers: mode === "compete-no-state" ? { RSC: "1" } : headers,
+                },
+              );
+              for await (const chunk of other.body) void chunk;
+            } finally {
+              window.releaseFirst();
+            }
+          }
+          const response = await intended;
+          const readerMode = mode.replace(/^compete-/, "");
+          if (
+            ["unread", "prefix-only", "cancel", "cancel-pending"].includes(
+              readerMode,
+            )
+          ) {
+            if (readerMode !== "unread") {
+              const reader = response.body.getReader();
+              await reader.read();
+              if (mode === "compete-cancel") await reader.cancel();
+              if (mode === "cancel-pending") {
+                const pending = reader.read();
+                await reader.cancel();
+                await pending;
+              }
+            }
             for (let i = 0; i < 6; i++) await frame();
           } else {
             const reader = response.body.getReader();
@@ -105,6 +174,10 @@ async function checkTitleControls(page) {
                 .get("content-type")
                 .includes("text/x-component") &&
               response.url === new URL(url, location.href).href;
+            if (mode === "late-duplicate") {
+              const duplicate = await fetch(url, { headers });
+              for await (const chunk of duplicate.body) void chunk;
+            }
           }
         }
         // Even a final URL matching the POST must not excuse a different Flight.
@@ -130,7 +203,7 @@ async function checkTitleControls(page) {
         await frame();
         return intact;
       },
-      { mode, prefix, tail },
+      { mode, prefix, tail, router },
     );
     let accepted = true;
     try {
@@ -141,7 +214,14 @@ async function checkTitleControls(page) {
         throw new Error("Title control unavailable");
       accepted = false;
     }
-    expect.soft(accepted, mode).toBe(mode === "intact");
+    const positive = ["intact", "compete-query", "compete-no-state"];
+    expect.soft(accepted, mode).toBe(positive.includes(mode));
+    expect
+      .soft(
+        await page.evaluate(() => window.fetch === window.originalFetch),
+        mode,
+      )
+      .toBe(true);
     if (
       [
         "missing",
@@ -149,7 +229,7 @@ async function checkTitleControls(page) {
         "duplicate-head",
         "duplicate-body",
         "replace-head",
-        "intact",
+        ...positive,
       ].includes(mode)
     )
       expect

@@ -116,6 +116,39 @@ function verify(root) {
     throw new Error("replay_output_retained");
   }
   console.log("LID_REPLAY_REPORTER_CHECK = PASS (6 expected failures, 1 unsafe control detected, 0 upload files)");
+
+  // Keep the unsafe control in a separate private child. Check teardown
+  // failures too, including a failed cleanup after an earlier error.
+  copyFileSync(path.join(__dirname, "candidate-title-failure-fixture.cjs"),
+    path.join(root, "standards-technical-lid-practice.spec.cjs"));
+  const titleMarker = "T" + randomUUID().slice(0, 8);
+  const titleCapture = path.join(root, "title-private");
+  mkdirSync(titleCapture, { mode: 0o700 });
+  const title = (unsafe) => run({
+    PRUFAI_E2E_ENROLLMENT_CAPTURE: path.join(titleCapture, "messages.jsonl"),
+    PRUFAI_TITLE_HELPER: path.join(__dirname, "candidate-title.cjs"),
+    PRUFAI_TITLE_MARKER: titleMarker,
+    PRUFAI_TITLE_UNSAFE: unsafe,
+  }, "--project=lid-practice");
+  const detector = title("1");
+  if (detector.status !== 1 || !detector.stdout?.includes(titleMarker) ||
+      ![secrets.access, secrets.response, secrets.form].every((value) => detector.stdout.includes(value))) {
+    throw new Error("unsafe_title_control_not_detected");
+  }
+  const checked = title("0");
+  const output = checked.stdout?.toString() || "";
+  const categories = [...output.matchAll(/Error: Candidate title (\w+) unavailable/g)]
+    .map(([, phase]) => phase);
+  const unexpected = (bytes) => bytes.includes(titleMarker) || contains(bytes, secrets) ||
+    /Protocol error|CDPSession\.|Target closed|Test timeout|\/candidate\/exams\/de-|_rsc=|Bearer /.test(bytes.toString());
+  if (checked.status !== 1 || !checked.stderr || !/^\s*8 failed(?:\s|$)/m.test(output) ||
+      unexpected(checked.stdout) || unexpected(checked.stderr) ||
+      categories.join(" ") !== "setup observation accessibility accessibility accessibility cleanup cleanup cleanup" ||
+      files(uploads).length || files(titleCapture).some((file) =>
+        !/[/\\](?:error-context\.md|\.last-run\.json)$/.test(file) || unexpected(readFileSync(file)))) {
+    throw new Error("title_reporter_check_failed");
+  }
+  console.log("CANDIDATE_TITLE_REPORTER_CHECK = PASS (8 expected failures, 1 unsafe control detected, 0 upload files)");
   return `${cases.length} expected failures, 1 unsafe control detected, ${privateFiles.length} private diagnostic files, ${publicFiles.length} upload files`;
 }
 

@@ -2,6 +2,10 @@ const path = require("node:path");
 const os = require("node:os");
 const { defineConfig } = require("@playwright/test");
 
+// Even without tracing, Playwright 1.56 snapshots the DOM on failure.
+// Apply to workers launched directly as well as the integrated runner.
+process.env.PLAYWRIGHT_NO_COPY_PROMPT = "1";
+
 const baseURL = process.env.PRUFAI_E2E_BASE_URL;
 const capture = process.env.PRUFAI_E2E_ENROLLMENT_CAPTURE;
 const enrollmentSpec = "**/pilot-enrollment.spec.cjs";

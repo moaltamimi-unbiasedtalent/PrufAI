@@ -12,6 +12,56 @@ fi
 
 REPOSITORY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPOSITORY_ROOT"
+# Every producer, including workers, service access logs and Playwright's
+# list reporter, writes privately. Publish only a new, fixed-format summary.
+upload_dir="${PRUFAI_E2E_ARTIFACT_DIR:-}"
+INTEGRATED_API_PID=""
+INTEGRATED_WEB_PID=""
+INTEGRATED_BROWSER_PID=""
+phase=preflight
+private_dir=""
+cleanup() {
+  local status=$? summary
+  trap '' INT TERM
+  for process_id in "$INTEGRATED_BROWSER_PID" "$INTEGRATED_API_PID" "$INTEGRATED_WEB_PID"; do
+    if [[ -n "$process_id" ]]; then
+      kill "$process_id" 2>/dev/null || true
+      wait "$process_id" 2>/dev/null || true
+    fi
+  done
+  if ! summary=$(node tests/browser/browser-evidence.cjs "$phase" "$status" "$private_dir/reporter.log"); then
+    summary="BROWSER_EVIDENCE = FAIL"
+    status=1
+  fi
+  if [[ -n "$private_dir" ]] && ! rm -rf -- "$private_dir"; then
+    summary="BROWSER_CLEANUP = FAIL"
+    status=1
+  fi
+  printf '%s\n' "$summary" >&3
+  if [[ "$status" != 0 && -n "$upload_dir" ]]; then
+    mkdir -p -- "$upload_dir"
+    # Never select an existing file or follow a stale summary symlink.
+    [[ ! -L "$upload_dir" && ! -e "$upload_dir/summary.txt" && ! -L "$upload_dir/summary.txt" ]]
+    (set -C; printf '%s\n' "$summary" >"$upload_dir/summary.txt")
+    if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+      echo 'summary=ready' >>"$GITHUB_OUTPUT"
+    fi
+  fi
+  exit "$status"
+}
+exec 3>&1
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+private_dir="$(mktemp -d /tmp/prufai-browser-enrollment.XXXXXXXX)"
+exec >"$private_dir/launcher.log" 2>&1
+export PRUFAI_E2E_ARTIFACT_DIR="$private_dir"
+export PRUFAI_E2E_ENROLLMENT_CAPTURE="$private_dir/messages.jsonl"
+export PRUFAI_E2E_API_RESTART_DIR="$private_dir/restart"
+mkdir "$PRUFAI_E2E_API_RESTART_DIR"
+# Playwright 1.56 also snapshots the DOM when traces and screenshots are off.
+export PLAYWRIGHT_NO_COPY_PROMPT=1
+
 export PYTHONPATH="$REPOSITORY_ROOT/services/api"
 python3 -c 'import os; from app.evaluation.disposable import assert_disposable_database; assert_disposable_database(os.environ["DATABASE_URL"])'
 # Only this guarded disposable target can resolve an isolated successor.
@@ -51,8 +101,6 @@ python3 scripts/initialize-audio-storage.py
 export PRUFAI_E2E_ALLOW_DEMO=1
 export PRUFAI_E2E_AUDIO_FAILURES=1
 export NODE_PATH="$PRUFAI_BROWSER_TOOL_DIR/node_modules"
-export PRUFAI_E2E_ARTIFACT_DIR="${PRUFAI_E2E_ARTIFACT_DIR:-$(mktemp -d /tmp/prufai-integrated-browser.XXXXXX)}"
-mkdir -p "$PRUFAI_E2E_ARTIFACT_DIR"
 INTEGRATED_API_PORT="${PRUFAI_E2E_API_PORT:-8010}"
 INTEGRATED_WEB_PORT="${PRUFAI_E2E_WEB_PORT:-3010}"
 # Refuse an occupied target before touching even the isolated database. A 200
@@ -84,6 +132,7 @@ PY
 export PRUFAI_API_BASE_URL="http://127.0.0.1:$INTEGRATED_API_PORT"
 export PRUFAI_E2E_BASE_URL="http://127.0.0.1:$INTEGRATED_WEB_PORT"
 
+phase=fixtures
 python3 scripts/migrate-evaluation-disposable.py
 python3 -m app.scripts.seed_demo
 export PRUFAI_E2E_REFERENCE_MANIFEST="$PRUFAI_E2E_ARTIFACT_DIR/evaluation-reference.json"
@@ -93,34 +142,10 @@ export PRUFAI_E2E_PRIVACY_MANIFEST="$PRUFAI_E2E_ARTIFACT_DIR/privacy-case.json"
 python3 scripts/seed-privacy-browser.py
 # Next.js records rewrites at build time. Build with this runner's exact API
 # target so a prior build cannot silently proxy to another local environment.
-npm run build --prefix apps/web >"$PRUFAI_E2E_ARTIFACT_DIR/build.log" 2>&1 || {
-  cat "$PRUFAI_E2E_ARTIFACT_DIR/build.log" >&2
-  exit 1
-}
+phase=build
+npm run build --prefix apps/web >"$private_dir/build.log" 2>&1
+phase=api_startup
 
-INTEGRATED_API_PID=""
-INTEGRATED_WEB_PID=""
-INTEGRATED_BROWSER_PID=""
-export PRUFAI_E2E_API_RESTART_DIR
-PRUFAI_E2E_API_RESTART_DIR="$(mktemp -d /tmp/prufai-browser-restart.XXXXXX)"
-enrollment_dir="$(mktemp -d /tmp/prufai-browser-enrollment.XXXXXX)"
-export PRUFAI_E2E_ENROLLMENT_CAPTURE="$enrollment_dir/messages.jsonl"
-cleanup() {
-  for process_id in "$INTEGRATED_BROWSER_PID" "$INTEGRATED_API_PID" "$INTEGRATED_WEB_PID"; do
-    if [[ -n "$process_id" ]]; then
-      kill "$process_id" 2>/dev/null || true
-      wait "$process_id" 2>/dev/null || true
-    fi
-  done
-  rm -f -- "$PRUFAI_E2E_API_RESTART_DIR/"{request,complete,complete.tmp,hold,paused,resume}
-  rmdir -- "$PRUFAI_E2E_API_RESTART_DIR"
-  rm -rf -- "$enrollment_dir/browser-results" "$enrollment_dir/lid-results"
-  rm -f -- "$PRUFAI_E2E_ENROLLMENT_CAPTURE"
-  rmdir -- "$enrollment_dir"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 # The test-only launcher permits scoped negative fault injection for recovery
 # acceptance; production still starts app.main directly and has no fault path.
 # All journeys share one loopback IP and intentionally restore/switch
@@ -140,30 +165,28 @@ INTEGRATED_WEB_PID=$!
 wait_ready() {
   local endpoint="$1"
   local process_id="$2"
-  local log_file="$3"
   for _ in $(seq 1 30); do
     if ! kill -0 "$process_id" 2>/dev/null; then
-      cat "$log_file" >&2
       return 1
     fi
     if curl --fail --silent --connect-timeout 1 --max-time 1 "$endpoint" >/dev/null; then
       if kill -0 "$process_id" 2>/dev/null; then
         return 0
       fi
-      cat "$log_file" >&2
       return 1
     fi
     sleep 1
   done
-  cat "$log_file" >&2
   return 1
 }
-wait_ready "$PRUFAI_API_BASE_URL/health" "$INTEGRATED_API_PID" "$PRUFAI_E2E_ARTIFACT_DIR/api.log"
-wait_ready "$PRUFAI_E2E_BASE_URL/login" "$INTEGRATED_WEB_PID" "$PRUFAI_E2E_ARTIFACT_DIR/web.log"
+wait_ready "$PRUFAI_API_BASE_URL/health" "$INTEGRATED_API_PID"
+phase=web_startup
+wait_ready "$PRUFAI_E2E_BASE_URL/login" "$INTEGRATED_WEB_PID"
 
+phase=journeys
 # Raw Playwright/Node debug streams can run before enrollment can sanitize errors.
 env -u DEBUG -u DEBUG_FILE -u PWDEBUG -u NODE_DEBUG -u NODE_DEBUG_NATIVE \
-  node "$PRUFAI_BROWSER_TOOL_DIR/node_modules/@playwright/test/cli.js" test --config tests/browser/playwright.config.cjs &
+  node "$PRUFAI_BROWSER_TOOL_DIR/node_modules/@playwright/test/cli.js" test --config tests/browser/playwright.config.cjs >"$private_dir/reporter.log" 2>&1 &
 INTEGRATED_BROWSER_PID=$!
 while kill -0 "$INTEGRATED_BROWSER_PID" 2>/dev/null; do
   if [[ -f "$PRUFAI_E2E_API_RESTART_DIR/request" && ! -e "$PRUFAI_E2E_API_RESTART_DIR/complete" ]]; then
@@ -190,7 +213,7 @@ while kill -0 "$INTEGRATED_BROWSER_PID" 2>/dev/null; do
     esac
     start_api "$pilot_profile"
     [[ "$INTEGRATED_API_PID" != "$old_api_pid" ]]
-    wait_ready "$PRUFAI_API_BASE_URL/health" "$INTEGRATED_API_PID" "$PRUFAI_E2E_ARTIFACT_DIR/api.log"
+    wait_ready "$PRUFAI_API_BASE_URL/health" "$INTEGRATED_API_PID"
     printf '%s %s\n' "$old_api_pid" "$INTEGRATED_API_PID" >"$PRUFAI_E2E_API_RESTART_DIR/complete.tmp"
     rm -- "$PRUFAI_E2E_API_RESTART_DIR/request"
     mv -- "$PRUFAI_E2E_API_RESTART_DIR/complete.tmp" "$PRUFAI_E2E_API_RESTART_DIR/complete"

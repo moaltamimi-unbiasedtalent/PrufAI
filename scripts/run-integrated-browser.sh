@@ -75,7 +75,7 @@ export SPEAKING_TEST_ADAPTER_ENABLED=1
 export KNOWLEDGE_EMBEDDING_BACKEND=deterministic
 export KNOWLEDGE_RERANKER_BACKEND=deterministic
 export AUTH_RATE_LIMIT_BACKEND=redis
-: "${REDIS_URL:?Set the owned disposable Redis URL}"
+unset REDIS_URL
 : "${PRUFAI_E2E_POSTGRES_CONTAINER_ID:?Set the owned disposable browser PostgreSQL container ID}"
 # Recorded evidence acceptance must use durable private storage. This preflight
 # never replaces a configured bucket or falls back to the standards memory mode.
@@ -85,14 +85,16 @@ export AUTH_RATE_LIMIT_BACKEND=redis
 : "${OBJECT_STORAGE_SECRET_KEY:?Set development storage credentials}"
 export OBJECT_STORAGE_BACKEND=s3
 python3 scripts/browser-postgres-outage.py verify
+# Pin both empty, run-owned services before seeding. Only the launcher holds
+# the pair identity. Workers can request the project boundary, never a URL.
+redis_pin=$(python3 scripts/browser_redis.py pin "")
 python3 - <<'PYTHON'
 import os
 from urllib.parse import urlsplit
 
-for key, schemes in (("REDIS_URL", {"redis", "rediss"}), ("OBJECT_STORAGE_ENDPOINT", {"http", "https"})):
-    target = urlsplit(os.environ[key])
-    if target.scheme not in schemes or target.hostname not in {"127.0.0.1", "localhost"}:
-        raise SystemExit(f"{key} must identify the disposable local browser service.")
+target = urlsplit(os.environ["OBJECT_STORAGE_ENDPOINT"])
+if target.scheme not in {"http", "https"} or target.hostname not in {"127.0.0.1", "localhost"}:
+    raise SystemExit("OBJECT_STORAGE_ENDPOINT must identify the disposable local browser service.")
 PYTHON
 python3 scripts/initialize-audio-storage.py
 export PRUFAI_E2E_ALLOW_DEMO=1
@@ -145,14 +147,19 @@ phase=api_startup
 
 # The test-only launcher permits scoped negative fault injection for recovery
 # acceptance; production still starts app.main directly and has no fault path.
-# All journeys share one loopback IP and intentionally restore/switch
-# sessions. Give only this guarded development child a bounded test capacity;
-# product authentication defaults and security-test settings stay unchanged.
+# One source per fixture. API restarts retain the selected Redis instance.
+# The capacity and window stay unchanged, including across worker replacement.
+redis_phase=initial
 start_api() {
+  local redis_port
+  redis_port=$(python3 scripts/browser_redis.py "$redis_phase" "$redis_pin")
+  [[ "$redis_port" =~ ^[0-9]+$ ]]
+  REDIS_URL="redis://127.0.0.1:$redis_port/0" \
   V1_PILOT_PROFILE="${1:-DISABLED}" AUTH_RATE_LIMIT_REFRESH_ATTEMPTS=120 AUTH_ENROLLMENT_DELIVERY_MODE=TEST_ONLY python3 scripts/browser_api.py --port "$INTEGRATED_API_PORT" >>"$PRUFAI_E2E_ARTIFACT_DIR/api.log" 2>&1 &
   INTEGRATED_API_PID=$!
 }
 start_api
+redis_phase=regression
 (
   cd apps/web
   exec npm run start -- --hostname 127.0.0.1 --port "$INTEGRATED_WEB_PORT"
@@ -180,15 +187,40 @@ wait_ready "$PRUFAI_API_BASE_URL/health" "$INTEGRATED_API_PID"
 phase=web_startup
 wait_ready "$PRUFAI_E2E_BASE_URL/login" "$INTEGRATED_WEB_PID"
 
+acknowledge_restart() {
+  printf '%s\n' "$1" >"$PRUFAI_E2E_API_RESTART_DIR/complete.tmp"
+  rm -- "$PRUFAI_E2E_API_RESTART_DIR/request"
+  mv -- "$PRUFAI_E2E_API_RESTART_DIR/complete.tmp" "$PRUFAI_E2E_API_RESTART_DIR/complete"
+}
+
 phase=journeys
 # Raw Playwright/Node debug streams can run before enrollment can sanitize errors.
 env -u DEBUG -u DEBUG_FILE -u PWDEBUG -u NODE_DEBUG -u NODE_DEBUG_NATIVE \
+  -u PRUFAI_REDIS_REGRESSION_ID -u PRUFAI_REDIS_PRACTICE_ID \
   node "$PRUFAI_BROWSER_TOOL_DIR/node_modules/@playwright/test/cli.js" test --config tests/browser/playwright.config.cjs >"$private_dir/reporter.log" 2>&1 &
 INTEGRATED_BROWSER_PID=$!
 while kill -0 "$INTEGRATED_BROWSER_PID" 2>/dev/null; do
   if [[ -f "$PRUFAI_E2E_API_RESTART_DIR/request" && ! -e "$PRUFAI_E2E_API_RESTART_DIR/complete" ]]; then
     # The request contains no target PID, command, database, or network input.
     # Restart only the API child launched by this guarded runner.
+    [[ ! -L "$PRUFAI_E2E_API_RESTART_DIR/request" ]]
+    request=$(cat "$PRUFAI_E2E_API_RESTART_DIR/request")
+    pilot_profile=DISABLED
+    case "$request" in
+      PRACTICE_GROUP)
+        # One-way transition. Worker replacement and enrollment setup must
+        # never clear a live budget or return to the regression fixture.
+        if [[ "$redis_phase" == practice ]]; then
+          python3 scripts/browser_redis.py practice "$redis_pin" >/dev/null
+          wait_ready "$PRUFAI_API_BASE_URL/ready" "$INTEGRATED_API_PID"
+          acknowledge_restart ready
+          continue
+        fi
+        redis_phase=enter ;;
+      BERLIN_LID_SYNTHETIC|BERLIN_LID_LOCKED) pilot_profile="$request" ;;
+      DISABLED|"") ;; # Empty request is the existing held-outage handshake.
+      *) exit 1 ;;
+    esac
     old_api_pid="$INTEGRATED_API_PID"
     kill "$old_api_pid"
     wait "$old_api_pid" || true
@@ -203,17 +235,16 @@ while kill -0 "$INTEGRATED_BROWSER_PID" 2>/dev/null; do
       done
       rm -f -- "$PRUFAI_E2E_API_RESTART_DIR/"{hold,paused,resume}
     fi
-    pilot_profile=DISABLED
-    case "$(cat "$PRUFAI_E2E_API_RESTART_DIR/request")" in
-      BERLIN_LID_SYNTHETIC) pilot_profile=BERLIN_LID_SYNTHETIC ;;
-      BERLIN_LID_LOCKED) pilot_profile=BERLIN_LID_LOCKED ;;
-    esac
     start_api "$pilot_profile"
     [[ "$INTEGRATED_API_PID" != "$old_api_pid" ]]
     wait_ready "$PRUFAI_API_BASE_URL/health" "$INTEGRATED_API_PID"
-    printf '%s %s\n' "$old_api_pid" "$INTEGRATED_API_PID" >"$PRUFAI_E2E_API_RESTART_DIR/complete.tmp"
-    rm -- "$PRUFAI_E2E_API_RESTART_DIR/request"
-    mv -- "$PRUFAI_E2E_API_RESTART_DIR/complete.tmp" "$PRUFAI_E2E_API_RESTART_DIR/complete"
+    if [[ "$redis_phase" == enter ]]; then
+      wait_ready "$PRUFAI_API_BASE_URL/ready" "$INTEGRATED_API_PID"
+      redis_phase=practice
+      acknowledge_restart ready
+    else
+      acknowledge_restart "$old_api_pid $INTEGRATED_API_PID"
+    fi
   fi
   sleep 0.2
 done

@@ -17,9 +17,11 @@ const {
   login,
   logout,
   restartOwnedApi,
+  enterPracticeGroup,
 } = require("./support.cjs");
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
+test.beforeAll(enterPracticeGroup);
 
 // Audit output is deliberately minimized: never retain axe HTML, selectors,
 // accessible names, answer text, URLs, credentials or private identifiers.

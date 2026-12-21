@@ -13,10 +13,12 @@ const {
   login,
   logout,
   restartOwnedApi,
+  enterPracticeGroup,
 } = require("./support.cjs");
 
 // One-time codes and passwords must stay out of failure artifacts and traces.
 test.use({ trace: "off", screenshot: "off", video: "off" });
+test.beforeAll(enterPracticeGroup);
 
 for (const german of [false, true]) {
   test(`account switching uses private ${german ? "German" : "English"} failures and explicit recovery`, async ({

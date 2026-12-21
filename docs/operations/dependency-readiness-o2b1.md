@@ -98,14 +98,29 @@ security disposition, E03A authorization or launch permission is granted.
 
 ## Disposable acceptance
 
-The hosted browser job supplies pinned pgvector, Redis and guarded MinIO.
+The hosted browser job supplies pinned pgvector, two disposable Redis services and guarded MinIO.
 The PostgreSQL outage journey uses the full ephemeral container ID from GitHub
 Actions and checks its image, configured database and published port before
 stopping it. Local use of the integrated runner requires the existing disposable
-database guard, `REDIS_URL`, and the full container ID in
+database guard and the full container ID in
 `PRUFAI_E2E_POSTGRES_CONTAINER_ID`. Its dedicated PostgreSQL container must be
 labelled `org.prufai.browser-disposable=<database name>`. Use the same pinned
-image as CI and an isolated Docker environment. The journey restarts the database
+image as CI and an isolated Docker environment.
+
+For a local run create two new empty instances of the pinned Redis image in
+`scripts/browser_redis.py`. Publish each only on loopback with
+`--publish 127.0.0.1::6379` and use disposable storage. Label them
+`org.prufai.browser-redis=<database name>-regression` and
+`org.prufai.browser-redis=<database name>-practice`. Supply their full Docker IDs
+in `PRUFAI_REDIS_REGRESSION_ID` and `PRUFAI_REDIS_PRACTICE_ID` respectively.
+Hosted labels use the run ID and attempt in place of the local database name.
+The launcher derives the endpoints, verifies both server identities and switches
+once before LiD or enrollment. Both projects share the second instance even
+after an API restart or worker replacement. The 120-request test allowance and
+300-second window still apply. The fixture owner must remove both instances
+on success and failure. Never clear a running counter or reuse an old fixture.
+
+The journey restarts the database
 in its cleanup path. The supply-chain rehearsal independently tests disposable
 PostgreSQL, Redis and guarded MinIO failure and recovery.
 

@@ -1,5 +1,11 @@
 const { expect } = require("@playwright/test");
-const { existsSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const {
+  existsSync,
+  linkSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} = require("node:fs");
 const path = require("node:path");
 const { fillSecret, readSignInToken } = require("./enrollment-probes.cjs");
 const password = process.env.PRUFAI_DEMO_PASSWORD || "Demo-PrufAI-2026!";
@@ -54,11 +60,19 @@ async function screenshot(page, name) {
   });
 }
 
+async function enterPracticeGroup() {
+  await requestApi("PRACTICE_GROUP");
+}
+
 async function restartOwnedApi(profile = "DISABLED") {
   if (
     !["DISABLED", "BERLIN_LID_SYNTHETIC", "BERLIN_LID_LOCKED"].includes(profile)
   )
     throw new Error("Unsupported disposable acceptance profile.");
+  await requestApi(profile);
+}
+
+async function requestApi(profile) {
   const directory = process.env.PRUFAI_E2E_API_RESTART_DIR;
   if (!directory)
     throw new Error(
@@ -66,17 +80,32 @@ async function restartOwnedApi(profile = "DISABLED") {
     );
   const completion = path.join(directory, "complete");
   rmSync(completion, { force: true });
-  writeFileSync(path.join(directory, "request"), `${profile}\n`, {
+  // Publish the command only after the complete fixed selector is written.
+  const pending = path.join(directory, "pending");
+  writeFileSync(pending, `${profile}\n`, {
     flag: "wx",
     mode: 0o600,
   });
+  linkSync(pending, path.join(directory, "request"));
+  rmSync(pending);
   await expect
     .poll(() => existsSync(completion), { timeout: 45_000 })
     .toBe(true);
+  if (profile === "PRACTICE_GROUP") {
+    expect(readFileSync(completion, "utf8") === "ready\n").toBe(true);
+    return;
+  }
   const [oldPid, newPid] = readFileSync(completion, "utf8").trim().split(" ");
   expect(oldPid).toMatch(/^\d+$/);
   expect(newPid).toMatch(/^\d+$/);
   expect(newPid).not.toBe(oldPid);
 }
 
-module.exports = { login, logout, apiResponse, screenshot, restartOwnedApi };
+module.exports = {
+  login,
+  logout,
+  apiResponse,
+  screenshot,
+  restartOwnedApi,
+  enterPracticeGroup,
+};

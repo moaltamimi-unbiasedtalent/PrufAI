@@ -5,7 +5,7 @@ const path = require("node:path");
 const { stripVTControlCharacters } = require("node:util");
 const { diagnostic } = require("./lid-replay-diagnostics.cjs");
 
-const [phase, status, file, run] = process.argv.slice(2);
+const [phase, status, file, run, scope] = process.argv.slice(2);
 if (!["preflight", "fixtures", "build", "api_startup", "web_startup", "journeys"].includes(phase)) {
   process.exit(1);
 }
@@ -59,17 +59,64 @@ const audits = new Map([
   ],
 ]);
 
-const controls = new Set(
+// Ownership is defined independently of the claims in the receipt. A test
+// cannot borrow another test's allowlisted control, even on a failed run.
+const upgrade = 'test(`Berlin writer upgrade retains version-${legacyVersion} queued answers and legacy fences until explicit recovery`,';
+const recovery = "Berlin rejection recovery preserves newer and legacy fences and fails closed on verification errors";
+const owners = new Map([
+  ["LiD Standards, institution and candidate run the real Berlin practice journey with separate thresholds",
+    ["LID_EXPIRY_ORDER_CHECK"]],
+  ["Berlin held attempt lock keeps startup read-only until explicit recovery", ["BARRIER_LOCK_STARTUP"]],
+  ["Berlin cross-partition writer authority blocks silent submission and retains the original pending operation",
+    ["WRITER_CROSS_PARTITION"]],
+  ["Berlin writer fencing persists through API restart and recovers an in-flight submission after explicit takeover",
+    ["WRITER_RESTART_AND_SUBMISSION"]],
+  ["Berlin legacy fence stays unknown through takeovers and permits only an explicit authenticated submission retry",
+    ["LEGACY_FENCE_RETRY_A9", "LEGACY_FENCE_PROVENANCE"]],
+]);
+const boundaries = ["newer", "legacy", "runtime-failure", "storage-failure", "submitted", "expired"]
+  .map((scenario) => "REJECTION_RECOVERY_BOUNDARY = PASS (" + scenario + ")");
+const controls = new Map(
   specs.get(practice).lines.flatMap((line) => {
     const match =
       /^\s*"(LID_EXPIRY_ORDER_CHECK|BARRIER_LOCK_STARTUP|WRITER_\w+|LEGACY_FENCE_\w+) = PASS \(([^"\n]+)\)",$/.exec(
         line,
       );
-    return match ? [match[1] + " = PASS (" + match[2] + ")"] : [];
+    return match ? [[match[1], match[1] + " = PASS (" + match[2] + ")"]] : [];
   }),
 );
-for (const scenario of ["newer", "legacy", "runtime-failure", "storage-failure", "submitted", "expired"]) {
-  controls.add("REJECTION_RECOVERY_BOUNDARY = PASS (" + scenario + ")");
+
+// The launcher supplies no selection flag. A receipt cannot downgrade a full
+// run to a subset. Consume the checked-out declarations as a multiset so
+// terminal order is irrelevant and substitution cannot hide a missing test.
+function declarations() {
+  const remaining = new Map();
+  for (const [spec, source] of specs) {
+    source.lines.forEach((text, i) => {
+      if (!/^\s*test\(/.test(text)) return;
+      const title = /^\s*test\("([^"\n]+)",/.exec(text)?.[1] || "";
+      const storage = spec === practice && text.trimStart().startsWith(upgrade);
+      // Non-evidence parameterized declarations (languages and clock skews)
+      // run twice. Explicitly selected synthetic loops have their own case sets.
+      const loop = source.lines[i - 1] || "";
+      const pair =
+        (spec === "pilot-enrollment.spec.cjs" && /^for \(const german of \[false, true\]/.test(loop)) ||
+        (spec === "recorded-audio-corrective.spec.cjs" && /^for \(const offset of \[-60_000, 60_000\]/.test(loop));
+      const syntheticLoop = scope === "--selected" && spec !== practice && !pair &&
+        !title && /^\s*for\s*\(/.test(loop);
+      const key = spec + ":" + (i + 1);
+      const required = storage ? ["WRITER_STORAGE_UPGRADE"] : owners.get(title) || [];
+      const expected = title === recovery ? boundaries : required.map((name) => controls.get(name));
+      for (const variant of storage ? [3, 4] : [0]) {
+        remaining.set(key + ":" + variant, {
+          title,
+          expected: spec === practice ? expected : [],
+          count: pair ? 2 : syntheticLoop ? Infinity : 1,
+        });
+      }
+    });
+  }
+  return remaining;
 }
 
 function requireEvidence(ok) {
@@ -99,7 +146,10 @@ function project() {
   requireEvidence(/^[a-f0-9-]{36}$/.test(run) && id === run && ["passed", "failed"].includes(outcome));
   requireEvidence(Array.isArray(plan) && plan.length > 0 && plan.length <= 9999);
   requireEvidence(Array.isArray(results) && results.length === plan.length);
+  requireEvidence(scope === undefined || scope === "--selected");
+  const remaining = declarations();
   const completed = new Set();
+  const observedAudits = new Set();
   const counts = { passed: 0, failed: 0, skipped: 0 };
   const lines = ["Running " + plan.length + " tests"];
   for (const row of results) {
@@ -108,13 +158,17 @@ function project() {
     requireEvidence(Number.isInteger(index) && !completed.has(index));
     completed.add(index);
     const entry = plan[index];
-    requireEvidence(Array.isArray(entry) && entry.length === 3);
-    const [project, spec, line] = entry;
+    requireEvidence(Array.isArray(entry) && (entry.length === 3 ||
+      (entry.length === 4 && [3, 4].includes(entry[3]))));
+    const [project, spec, line, variant = 0] = entry;
     const source = specs.get(spec);
     requireEvidence(source && source.project === project && Number.isInteger(line));
-    const declaration = source.lines[line - 1];
-    requireEvidence(/^\s*test\(/.test(declaration));
-    const title = /^\s*test\("([^"\n]+)",/.exec(declaration)?.[1] || "";
+    const key = spec + ":" + line + ":" + variant;
+    const owner = remaining.get(key);
+    requireEvidence(owner);
+    if (--owner.count === 0) remaining.delete(key);
+    const { title } = owner;
+    const requiredControls = new Set(owner.expected);
     requireEvidence(["passed", "failed", "timedOut", "skipped"].includes(actual));
     const state = actual === "timedOut" ? "failed" : actual;
     counts[state]++;
@@ -122,24 +176,24 @@ function project() {
     lines.push(mark + " " + (index + 1) + " [" + project + "] " + title);
     const expected = new Set(spec === practice ? audits.get(title) : []);
     requireEvidence(Array.isArray(claims));
-    const seen = new Set();
     for (const claim of claims) {
       requireEvidence(spec === practice && Array.isArray(claim) && claim.length === 2);
       const [type, value] = claim;
-      requireEvidence(typeof value === "string" && !seen.has(value));
-      seen.add(value);
+      requireEvidence(typeof value === "string");
       if (type === "prufai-audit") {
         const match = /^([a-z0-9-]+) (none|color-contrast|review-required)$/.exec(value);
-        requireEvidence(match && expected.delete(match[1]));
+        requireEvidence(match && expected.delete(match[1]) && !observedAudits.has(match[1]));
+        observedAudits.add(match[1]);
         if (state === "passed")
           lines.push("E05B_AUDIT " + match[1] + " PASS; manual-review-rules=" + match[2]);
       } else {
-        requireEvidence(type === "prufai-control" && controls.has(value));
+        requireEvidence(type === "prufai-control" && requiredControls.delete(value));
         if (state === "passed") lines.push(value);
       }
     }
-    requireEvidence(state !== "passed" || expected.size === 0);
+    requireEvidence(state !== "passed" || (expected.size === 0 && requiredControls.size === 0));
   }
+  requireEvidence(scope === "--selected" || remaining.size === 0);
   if (outcome === "passed") requireEvidence(status === "0" && counts.passed === plan.length);
   else requireEvidence(status === "1" && counts.failed > 0);
   for (const [label, count] of Object.entries(counts)) if (count) lines.push(count + " " + label);

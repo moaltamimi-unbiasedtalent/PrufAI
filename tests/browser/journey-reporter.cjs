@@ -17,7 +17,16 @@ class JourneyReporter {
       const { file, line } = test.location;
       if (path.dirname(file) !== config.rootDir || this.index.has(test.id)) this.valid = false;
       this.index.set(test.id, index);
-      return [test.parent.project().name, path.basename(file), line];
+      const entry = [test.parent.project().name, path.basename(file), line];
+      // The two upgrades share a location and a public control. Only retain
+      // their declared version, never a runtime title or arbitrary annotation.
+      const versions = (test.annotations || []).filter(({ type }) => type === "prufai-storage-version");
+      if (versions.length) {
+        const version = versions[0].description;
+        if (versions.length !== 1 || !["3", "4"].includes(version)) this.valid = false;
+        else entry.push(Number(version));
+      }
+      return entry;
     });
   }
 

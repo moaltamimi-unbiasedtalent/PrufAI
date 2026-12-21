@@ -86,7 +86,7 @@ module.exports = function checkJourneys(cli, parent) {
     assert.ok(raw.includes(marker) && text.every((value) => raw.includes(value)));
     writeFileSync(log, raw);
     function project(status) {
-      const result = spawnSync(process.execPath, [script, "journeys", String(status), log, run], options);
+      const result = spawnSync(process.execPath, [script, "journeys", String(status), log, run, "--selected"], options);
       assert.equal(result.stderr.length, 0);
       assert.ok(!result.stdout.includes(marker));
       return result;
@@ -198,6 +198,97 @@ module.exports = function checkJourneys(cli, parent) {
     change(copy);
     refuse(JSON.stringify(copy));
   }
+  checkBindings(root, lid);
   rmSync(root, { recursive: true, force: true });
   console.log("JOURNEY_EVIDENCE_CHECK = PASS (typed outcomes, audit provenance, invalid receipts refused)");
 };
+
+// Exercise the real projector against private copies of receipts. No service is
+// started and no fixture assertion, title or diagnostic is sent to stdout.
+function checkBindings(root, lid) {
+  const script = path.join(__dirname, "browser-evidence.cjs");
+  const source = readFileSync(path.join(__dirname, lid), "utf8").split("\n");
+  const log = path.join(root, "binding.log");
+  const file = path.join(root, "journeys.json");
+  const run = randomUUID();
+  writeFileSync(log, "");
+  const control = (name) => {
+    const line = source.find((text) => text.trim().startsWith('"' + name + ' = PASS ('));
+    return ["prufai-control", JSON.parse(line.trim().slice(0, -1))];
+  };
+  const entry = (prefix, ...variant) => {
+    const line = source.findIndex((text) => /^\s*test\(/.test(text) && text.includes(prefix));
+    assert.ok(line >= 0);
+    return ["lid-practice", lid, line + 1, ...variant];
+  };
+  const overview = entry("Berlin practice overview shows saved answers");
+  const expiry = control("LID_EXPIRY_ORDER_CHECK");
+  const states = (names) => names.split(" ").map((name) => ["prufai-audit", name + " none"]);
+  const expiryAudit = states("timer-milestone result-withheld result-available result-error result-recovered");
+  const first = entry("LiD Standards, institution and candidate");
+  const dialog = entry("E05B synthetic accessibility audits");
+  const audits = states("login preparation ready-to-start started-answers overview-1280-css-zoom-1 " +
+    "overview-320-css-zoom-1 overview-640-css-zoom-2 save-in-progress save-error retry-confirmed " +
+    "network-interruption submission-dialog dialog-dismissed");
+  const manual = structuredClone(audits);
+  manual.find(([, claim]) => claim.startsWith("submission-dialog "))[1] = "submission-dialog color-contrast";
+  const upgrade = control("WRITER_STORAGE_UPGRADE");
+  const storage = (v) => entry("Berlin writer upgrade retains version-", v);
+  const failures = [];
+  function check(name, rows, valid, { full = false, exit = 0, projector = script } = {}) {
+    const plan = rows.map(([declaration]) => declaration);
+    const results = rows.map(([, claims, status = "passed"], i) => [i, status, claims]);
+    writeFileSync(file, JSON.stringify([run, exit ? "failed" : "passed", plan, results.reverse()]));
+    const child = spawnSync(process.execPath, [
+      projector, "journeys", String(exit), log, run, ...(full ? [] : ["--selected"]),
+    ], { timeout: 5000 });
+    const text = child.stdout.toString();
+    const refused = exit
+      ? "BROWSER_JOURNEYS = FAIL\nBROWSER_EVIDENCE = UNAVAILABLE\n"
+      : "BROWSER_EVIDENCE = FAIL\n";
+    if (child.stderr.length || child.status !== (valid || exit ? 0 : 1) ||
+        (valid ? !text.endsWith(rows.length + " passed\n") : text !== refused)) failures.push(name);
+  }
+  check("owner", [[first, [...expiryAudit, expiry]], [overview, []]], true);
+  check("misbound", [[overview, [expiry]]], false);
+  check("duplicate", [[first, [...expiryAudit, expiry]], [overview, [expiry]]], false);
+  check("missing", [[first, expiryAudit]], false);
+  check("failed owner", [[first, [], "failed"], [overview, [expiry]]], false, { exit: 1 });
+  for (const name of ["BARRIER_LOCK_STARTUP", "WRITER_CROSS_PARTITION",
+    "WRITER_RESTART_AND_SUBMISSION", "WRITER_STORAGE_UPGRADE",
+    "LEGACY_FENCE_RETRY_A9", "LEGACY_FENCE_PROVENANCE"]) {
+    check(name, [[overview, [control(name)]]], false);
+  }
+  check("recovery", [[overview, [["prufai-control", "REJECTION_RECOVERY_BOUNDARY = PASS (legacy)"]]]], false);
+  const recovery = entry("Berlin rejection recovery preserves newer");
+  const boundaries = ["newer", "legacy", "runtime-failure", "storage-failure", "submitted", "expired"]
+    .map((scenario) => ["prufai-control", "REJECTION_RECOVERY_BOUNDARY = PASS (" + scenario + ")"]);
+  check("boundaries", [[recovery, boundaries]], true);
+  check("missing boundary", [[recovery, boundaries.slice(1)]], false);
+  check("duplicate boundary", [[recovery, [...boundaries, boundaries[0]]]], false);
+  check("manual", [[dialog, manual]], true);
+  check("conflicting audits", [[dialog, manual], [dialog, audits]], false);
+  check("duplicate audits", [[dialog, manual], [dialog, manual]], false);
+  check("substitution", [[overview, []], [overview, []]], false);
+  check("storage pair", [[storage(3), [upgrade]], [storage(4), [upgrade]]], true);
+  check("storage filtered", [[storage(4), [upgrade]]], true);
+  check("storage duplicate", [[storage(3), [upgrade]], [storage(3), [upgrade]]], false);
+  check("storage unknown", [[storage(5), [upgrade]]], false);
+  check("storage missing", [[storage(4), []]], false);
+  check("short full plan", [[overview, []]], false, { full: true });
+
+  // Exercise the default full-run contract with a small independent roster.
+  const projector = path.join(root, "browser-evidence.cjs");
+  writeFileSync(path.join(root, "projection.spec.cjs"), 'test("first", () => {});\ntest("second", () => {});\n');
+  writeFileSync(path.join(root, lid), source[dialog[2] - 1] + "\n" + source[overview[2] - 1] + "\n");
+  const a = [["regression", "projection.spec.cjs", 1], []];
+  const b = [["regression", "projection.spec.cjs", 2], []];
+  const c = [["lid-practice", lid, 1], manual];
+  const d = [["lid-practice", lid, 2], []];
+  const full = { full: true, projector };
+  check("complete", [a, b, c, d], true, full);
+  check("short", [a, c, d], false, full);
+  check("replace audit", [a, b, d, d], false, full);
+  check("replace ordinary", [b, b, c, d], false, full);
+  assert.deepEqual(failures, []);
+}

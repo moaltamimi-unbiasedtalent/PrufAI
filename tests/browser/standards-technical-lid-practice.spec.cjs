@@ -4130,7 +4130,9 @@ test("Berlin writer fencing persists through API restart and recovers an in-flig
 });
 
 for (const legacyVersion of [3, 4]) {
-  test(`Berlin writer upgrade retains version-${legacyVersion} queued answers and legacy fences until explicit recovery`, async ({
+  test(`Berlin writer upgrade retains version-${legacyVersion} queued answers and legacy fences until explicit recovery`, {
+    annotation: { type: "prufai-storage-version", description: String(legacyVersion) },
+  }, async ({
     page,
   }) => {
     const { id, org } = await createPracticeAssignment(page),

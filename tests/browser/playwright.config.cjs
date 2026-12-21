@@ -26,6 +26,15 @@ if (
   );
 }
 
+const reporter = [["list"]];
+const run = process.env.PRUFAI_BROWSER_EVIDENCE_RUN;
+if (run) {
+  reporter.push([
+    require.resolve("./journey-reporter.cjs"),
+    { directory: path.dirname(capture), run },
+  ]);
+}
+
 module.exports = defineConfig({
   testDir: __dirname,
   testMatch: "*.spec.cjs",
@@ -33,7 +42,7 @@ module.exports = defineConfig({
   retries: 0,
   timeout: 180_000,
   expect: { timeout: 15_000 },
-  reporter: [["list"]],
+  reporter,
   outputDir: path.join(
     process.env.PRUFAI_E2E_ARTIFACT_DIR || "/tmp/prufai-integrated-browser",
     "results",

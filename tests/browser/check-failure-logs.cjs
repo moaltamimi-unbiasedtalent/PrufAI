@@ -1,6 +1,9 @@
 const { spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, copyFileSync, rmSync, writeFileSync } = require("node:fs");
+const {
+  closeSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
+  openSync, readFileSync, readdirSync, readSync, rmSync, symlinkSync, writeFileSync,
+} = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
@@ -24,14 +27,109 @@ function files(directory) {
     .map((entry) => path.join(entry.parentPath, entry.name));
 }
 
-function verifyContainment(root, checked, secrets, marker, unexpected) {
-  // Exercise the real launcher traps in a private child. Stop at the first
-  // Python preflight, before creating any services or contacting a database.
-  const runner = path.resolve(__dirname, "../../scripts/run-integrated-browser.sh");
-  const raw = "GET /exam-attempts/" + marker + " HTTP/1.1\n" +
-    "Protocol error " + JSON.stringify(secrets) + "\n";
+// Faults are injected only in the isolated staging child. The launcher and
+// staging code have no test-mode switches.
+const stagingFault = `
+import os, runpy, stat, sys
+fault = os.environ["CASE"]
+write, close, link, open_fd = os.write, os.close, os.link, os.open
+pread, inspect = os.pread, os.stat
+summary = os.path.join(sys.argv[-1], "summary.txt")
+replacement = os.environ["PROBE"] + ".replacement"
+reads = 0
+checked_fd = None
+def acquire(name, flags, *args, **kwargs):
+    fd = open_fd(name, flags, *args, **kwargs)
+    if fault == "late-swap" and flags & os.O_APPEND:
+        hit()
+        os.rename(sys.argv[1], sys.argv[1] + ".original")
+        os.mkdir(sys.argv[1])
+    return fd
+def hit():
+    with open(os.environ["PROBE"] + ".hit", "xb"):
+        pass
+def publish(*args, **kwargs):
+    if fault == "late-stale":
+        hit()
+        with open(os.path.join(sys.argv[1], "summary.txt"), "x") as f:
+            f.write("late")
+    link(*args, **kwargs)
+    if fault == "replace":
+        hit()
+        os.replace(replacement, summary)
+    if fault == "same-metadata":
+        before = inspect(summary)
+        with open(summary, "r+b") as f:
+            f.write(b"!" * before.st_size)
+        os.utime(summary, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = inspect(summary)
+        if os.path.samestat(before, after) and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns:
+            hit()
+def read(fd, length, offset):
+    global reads, checked_fd
+    data = pread(fd, length, offset)
+    reads += 1
+    if fault == "after-readback" and reads == 1:
+        if os.pwrite(fd, b"!" * len(data), 0) == len(data):
+            hit()
+    if reads == 2:
+        checked_fd = fd
+        if fault == "after-final-read":
+            os.replace(replacement, summary)
+            hit()
+        if fault == "final-short":
+            hit()
+            return data[:-1]
+        if fault == "final-read-error":
+            hit()
+            raise OSError("private")
+    return data
+def snapshot(name, *args, **kwargs):
+    info = inspect(name, *args, **kwargs)
+    if fault == "after-snapshot" and name == "summary.txt" and os.path.exists(replacement):
+        os.replace(replacement, summary)
+        hit()
+    return info
+def put(fd, data):
+    if fault == "write":
+        hit()
+        raise OSError("private")
+    if fault == "short":
+        hit()
+        return write(fd, data[:-1])
+    return write(fd, data)
+def finish(fd):
+    regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    close(fd)
+    if regular:
+        if fault == "close" or (fault == "final-close" and fd == checked_fd):
+            hit()
+            raise OSError("private")
+        if fault == "swap":
+            hit()
+            os.rename(sys.argv[1], sys.argv[1] + ".original")
+            os.mkdir(sys.argv[1])
+os.write, os.close, os.link, os.open = put, finish, publish, acquire
+os.pread, os.stat = read, snapshot
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+`;
+
+function verifyDestinations(root, runner, raw) {
+  // Stop before any service is contacted. Exercise the real EXIT trap for
+  // failures and signals. A blocked FIFO must not trap the test's timeout.
   const script = `
+    if [[ "$CASE" == cleanup ]]; then
+      mktemp() { command mktemp -d "$PROBE.private.XXXXXXXX"; }
+      rm() { return 77; }
+    fi
     python3() {
+      if [[ "$1" == -I ]]; then
+        if [[ -z "$FAULT" ]]; then command python3 "$@"; return $?; fi
+        shift 2
+        command python3 -I -S -c "$FAULT" "$@"
+        return $?
+      fi
       printf '%s' "$PRUFAI_E2E_ARTIFACT_DIR" >"$PROBE"
       for file in api.log web.log error-context.md; do
         printf '%s' "$PRIVATE_LOG" >"$PRUFAI_E2E_ARTIFACT_DIR/$file"
@@ -42,25 +140,104 @@ function verifyContainment(root, checked, secrets, marker, unexpected) {
     }
     source "$1"
   `;
+  const faults = [
+    "write", "short", "close", "swap", "late-stale", "replace", "late-swap",
+    "after-readback", "same-metadata", "after-snapshot", "after-final-read",
+    "final-short", "final-read-error", "final-close",
+  ];
+  const modes = [
+    "fresh", "existing-dir", "stale", "hardlink", "symlink", "dangling", "folder",
+    "dirlink", "broken-dirlink", "ancestor", "fifo", "fifo-link", "fifo-alone",
+    "fifo-link-alone", "output-pipe", "output-link", ...faults,
+  ];
   for (const [signal, status] of [["FAIL", 1], ["INT", 130], ["TERM", 143]]) {
-    const dir = path.join(root, signal);
-    const probe = dir + ".probe";
-    const output = dir + ".output";
-    const child = spawnSync("bash", ["-c", script, "probe", runner], {
-      env: {
-        PATH: process.env.PATH, DATABASE_URL: "postgresql+psycopg://invalid",
-        PRUFAI_BROWSER_TOOL_DIR: root, PRUFAI_E2E_ARTIFACT_DIR: dir,
-        PRIVATE_LOG: raw, PROBE: probe, SIGNAL: signal, GITHUB_OUTPUT: output,
-      },
-      timeout: 10_000,
-    });
-    const expected = "BROWSER_PREFLIGHT = " + (status === 1 ? "FAIL" : "INTERRUPTED") + "\n";
-    if (child.status !== status || child.stdout.toString() !== expected || child.stderr.length ||
-        existsSync(readFileSync(probe, "utf8")) || readFileSync(output, "utf8") !== "summary=ready\n" ||
-        files(dir).length !== 1 || readFileSync(path.join(dir, "summary.txt"), "utf8") !== expected) {
-      throw new Error("private_launcher_cleanup_failed");
+    for (const mode of signal === "FAIL" ? [...modes, "cleanup"] : modes) {
+      const base = mkdtempSync(path.join(root, "stage-"));
+      const target = path.join(base, "target");
+      const stale = path.join(base, "stale");
+      const probe = path.join(base, "probe");
+      const output = path.join(base, "output");
+      const parent = path.join(base, "upload");
+      const dir = mode === "ancestor" ? path.join(parent, "child") : parent;
+      const summary = path.join(dir, "summary.txt");
+      mkdirSync(target);
+      writeFileSync(stale, raw);
+      if (["dirlink", "broken-dirlink", "ancestor"].includes(mode)) {
+        symlinkSync(mode === "broken-dirlink" ? target + ".absent" : target, parent);
+      } else if (mode !== "fresh") mkdirSync(dir);
+      if (mode === "stale") writeFileSync(summary, raw);
+      if (mode === "existing-dir") writeFileSync(output, "previous=value\n");
+      if (mode === "hardlink") linkSync(stale, summary);
+      if (mode === "symlink") symlinkSync(stale, summary);
+      if (mode === "dangling") symlinkSync(stale + ".absent", summary);
+      if (mode === "folder") mkdirSync(summary);
+      const replace = ["replace", "after-snapshot", "after-final-read"].includes(mode);
+      if (replace) writeFileSync(probe + ".replacement", raw);
+      if (mode === "output-link") symlinkSync(stale, output);
+      if (mode === "output-pipe" && spawnSync("mkfifo", [output]).status !== 0) {
+        throw new Error("output_pipe_fixture_failed");
+      }
+      let reader;
+      if (mode.startsWith("fifo")) {
+        const pipe = mode.includes("link") ? path.join(base, "pipe") : summary;
+        if (spawnSync("mkfifo", [pipe]).status !== 0) throw new Error("fifo_fixture_failed");
+        if (pipe !== summary) symlinkSync(pipe, summary);
+        if (!mode.endsWith("alone")) reader = openSync(pipe, constants.O_RDONLY | constants.O_NONBLOCK);
+      }
+      try {
+        const original = lstatSync(summary, { throwIfNoEntry: false });
+        const child = spawnSync("bash", ["-c", script, "probe", runner], {
+          env: {
+            PATH: process.env.PATH, DATABASE_URL: "postgresql+psycopg://invalid",
+            PRUFAI_BROWSER_TOOL_DIR: root, PRUFAI_E2E_ARTIFACT_DIR: dir,
+            PRIVATE_LOG: raw, PROBE: probe, SIGNAL: signal, GITHUB_OUTPUT: output,
+            CASE: mode, FAULT: faults.includes(mode) ? stagingFault : "",
+          },
+          timeout: 10_000, killSignal: "SIGKILL",
+        });
+        const expected = mode === "cleanup" ? "BROWSER_CLEANUP = FAIL\n" :
+          "BROWSER_PREFLIGHT = " + (status === 1 ? "FAIL" : "INTERRUPTED") + "\n";
+        const publish = ["fresh", "existing-dir", "cleanup"].includes(mode);
+        const flag = existsSync(output) && lstatSync(output).isFile() ? readFileSync(output, "utf8") : "";
+        const prefix = mode === "existing-dir" ? "previous=value\n" : "";
+        const privateDir = readFileSync(probe, "utf8");
+        if (child.status !== status || child.stdout.toString() !== expected || child.stderr.length ||
+            existsSync(privateDir) !== (mode === "cleanup") || flag !== prefix + (publish ? "summary=ready\n" : "") ||
+            readFileSync(stale, "utf8") !== raw || existsSync(stale + ".absent") ||
+            readdirSync(target).length || (mode === "stale" && readFileSync(summary, "utf8") !== raw)) {
+          throw new Error("private_launcher_cleanup_failed");
+        }
+        if (original) {
+          const retained = lstatSync(summary);
+          if (original.dev !== retained.dev || original.ino !== retained.ino || original.mode !== retained.mode) {
+            throw new Error("existing_destination_changed");
+          }
+        }
+        if (faults.includes(mode) !== existsSync(probe + ".hit") ||
+            (mode === "late-stale" && readFileSync(summary, "utf8") !== "late") ||
+            (replace && readFileSync(summary, "utf8") !== raw) ||
+            (["after-readback", "same-metadata"].includes(mode) &&
+              readFileSync(summary, "utf8") !== "!".repeat(expected.length)) ||
+            (["write", "short", "close", "swap"].includes(mode) && readdirSync(dir).length)) {
+          throw new Error("staging_fault_not_contained");
+        }
+        if (publish && (files(dir).length !== 1 || !lstatSync(summary).isFile() ||
+            readFileSync(summary, "utf8") !== expected)) throw new Error("invalid_staged_summary");
+        if (reader !== undefined && readSync(reader, Buffer.alloc(1)) !== 0) throw new Error("fifo_write");
+      } finally {
+        if (reader !== undefined) closeSync(reader);
+      }
     }
   }
+}
+
+function verifyContainment(root, checked, secrets, marker, unexpected) {
+  // Exercise the real launcher traps in a private child. Stop at the first
+  // Python preflight, before creating any services or contacting a database.
+  const runner = path.resolve(__dirname, "../../scripts/run-integrated-browser.sh");
+  const raw = "GET /exam-attempts/" + marker + " HTTP/1.1\n" +
+    "Protocol error " + JSON.stringify(secrets) + "\n";
+  verifyDestinations(root, runner, raw);
 
   // Include the real eight-fault reporter, a raw log, and hostile fields in
   // an otherwise valid replay diagnostic. Only fixed categories may survive.

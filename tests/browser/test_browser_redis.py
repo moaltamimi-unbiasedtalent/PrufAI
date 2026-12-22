@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import subprocess
 import sys
@@ -18,43 +19,126 @@ from redis.exceptions import RedisError
 from scripts import browser_redis as fixtures
 
 OWNER = "prufai_eval2_browser_" + secrets.token_hex(16)
+ACQUISITION = fixtures.LABEL + ".acquisition"
+UNVERIFIED = "Browser Redis cleanup unverified"
+BINDINGS = {"6379/tcp": [{"HostIp": "127.0.0.1", "HostPort": ""}]}
+
+
+def _identity(raw: bytes) -> str:
+    if not re.fullmatch(rb"[0-9a-f]{64}\n?", raw):
+        raise ValueError("Browser Redis identity unavailable")
+    return raw.decode("ascii").strip()
+
+
+def _owned(name: str, owner: str, expected: str | None, *, starting: bool) -> str:
+    # Never inspect a name or trust a partial ID from the launch response.
+    matches = fixtures.docker(
+        "ps",
+        "-aq",
+        "--no-trunc",
+        "--filter",
+        f"name=^/{name}$",
+        "--filter",
+        f"label={fixtures.LABEL}={owner}",
+        "--filter",
+        f"label={ACQUISITION}={name}",
+    )
+    cid = _identity(matches)
+    if expected is not None and cid != expected:
+        raise ValueError("Browser Redis identity changed")
+    (info,) = json.loads(fixtures.docker("container", "inspect", cid))
+    config, host = info["Config"], info["HostConfig"]
+    if not (
+        info["Id"] == cid
+        and info["Name"] == "/" + name
+        and config["Image"] == fixtures.IMAGE
+        and config["Labels"][fixtures.LABEL] == owner
+        and config["Labels"][ACQUISITION] == name
+        and host["AutoRemove"] is True
+        and host["Tmpfs"] == {"/data": ""}
+        and host["PortBindings"] == BINDINGS
+        and host["NetworkMode"] in ("bridge", "default")
+        and not host.get("Binds")
+        and not host.get("Mounts")
+        and not host.get("Privileged")
+        and (not starting or info["State"]["Status"] == "created")
+    ):
+        raise ValueError("Browser Redis ownership unverified")
+    return cid
 
 
 @contextmanager
 def service(role: str) -> Iterator[str]:
-    label = f"{fixtures.LABEL}={OWNER}-{role}"
-    container = (
-        fixtures.docker(
-            "run",
-            "--detach",
-            "--rm",
-            "--label",
-            label,
-            "--tmpfs",
-            "/data",
-            "--publish",
-            "127.0.0.1::6379",
-            fixtures.IMAGE,
-        )
-        .decode()
-        .strip()
-    )
+    owner = f"{OWNER}-{role}"
+    name = "prufai-redis-" + secrets.token_hex(16)
+    container = None
+    failure = None
     try:
-        # Only wait for the newly launched service, never retry a journey.
-        deadline = time.monotonic() + 15
-        while True:
-            try:
-                fixtures.inspect_fixture(OWNER, role, container)
-                break
-            except (RedisError, subprocess.CalledProcessError, ValueError):
-                if time.monotonic() >= deadline:
-                    raise
+        try:
+            # A late create cannot start Redis. Acquire a verified ID before starting.
+            container = _identity(
+                fixtures.docker(
+                    "create",
+                    "--rm",
+                    "--name",
+                    name,
+                    "--label",
+                    f"{fixtures.LABEL}={owner}",
+                    "--label",
+                    f"{ACQUISITION}={name}",
+                    "--tmpfs",
+                    "/data",
+                    "--publish",
+                    "127.0.0.1::6379",
+                    fixtures.IMAGE,
+                )
+            )
+            _owned(name, owner, container, starting=True)
+            if _identity(fixtures.docker("start", container)) != container:
+                raise ValueError("Browser Redis start identity changed")
+            # Only wait for the newly launched service, never retry a journey.
+            deadline = time.monotonic() + 15
+            while True:
+                try:
+                    fixtures.inspect_fixture(OWNER, role, container)
+                    break
+                except (RedisError, subprocess.CalledProcessError, ValueError):
+                    if time.monotonic() >= deadline:
+                        raise
+        except subprocess.TimeoutExpired as exc:
+            raise subprocess.TimeoutExpired("Browser Redis fixture", exc.timeout) from None
+        except subprocess.CalledProcessError as exc:
+            raise subprocess.CalledProcessError(exc.returncode, "Browser Redis fixture") from None
+        except RedisError:
+            raise RedisError("Browser Redis readiness failed") from None
+        except OSError:
+            raise OSError("Browser Redis acquisition failed") from None
+        except (ValueError, KeyError, TypeError, IndexError):
+            raise ValueError("Browser Redis acquisition failed") from None
         yield container
+    except BaseException as exc:
+        failure = exc
+        raise
     finally:
-        (info,) = json.loads(fixtures.docker("container", "inspect", container))
-        assert info["Id"] == container
-        assert info["Config"]["Labels"][fixtures.LABEL] == f"{OWNER}-{role}"
-        fixtures.docker("rm", "--force", container)
+        try:
+            # Even an empty lookup after a timeout cannot rule out late creation.
+            cid = _owned(name, owner, container, starting=False)
+            if _identity(fixtures.docker("rm", "--force", cid)) != cid:
+                raise RuntimeError(UNVERIFIED)
+            if fixtures.docker("ps", "-aq", "--no-trunc", "--filter", f"id={cid}").strip():
+                raise RuntimeError(UNVERIFIED)
+        except (
+            RuntimeError,
+            ValueError,
+            KeyError,
+            TypeError,
+            IndexError,
+            OSError,
+            subprocess.SubprocessError,
+        ):
+            if failure is None:
+                raise RuntimeError(UNVERIFIED) from None
+            failure.add_note(UNVERIFIED)
 
 
 def test_dedicated_budgets_and_cleanup() -> None:
@@ -177,3 +261,181 @@ def test_refuse_unverified_ports_and_identity() -> None:
         redis.return_value.__enter__.return_value.info.return_value = {"run_id": "b" * 40}
         with pytest.raises(ValueError):
             fixtures.inspect_fixture(OWNER, "practice", container)
+
+
+class _Docker:
+    """Model daemon state independently of what the CLI manages to return."""
+
+    def __init__(self, fault: str = "") -> None:
+        self.fault = fault
+        self.ids: set[str] = set()
+        self.started: list[str] = []
+        self.removed: list[str] = []
+        self.names: list[str] = []
+        self.metadata: dict[str, dict[str, object]] = {}
+        self.inspected: list[str] = []
+
+    def __call__(self, *args: str) -> bytes:
+        op = args[0]
+        if op in {"create", "run"}:
+            if self.fault == "before":
+                raise subprocess.TimeoutExpired("private-marker", 5)
+            name = args[args.index("--name") + 1] if "--name" in args else ""
+            labels = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "--label")
+            self.names.append(name)
+            cid = f"{len(self.names):064x}"
+            self.ids.add(cid)
+            self.metadata[cid] = {
+                "Id": cid,
+                "Name": "/" + name,
+                "Config": {"Image": args[-1], "Labels": labels},
+                "State": {"Status": "created"},
+                "HostConfig": {
+                    "AutoRemove": True,
+                    "Tmpfs": {"/data": ""},
+                    "PortBindings": {"6379/tcp": [{"HostIp": "127.0.0.1", "HostPort": ""}]},
+                    "NetworkMode": "bridge",
+                },
+            }
+            if op == "run":
+                self.started.append(cid)
+            if self.fault in {"lost", "multiple", "late", "cleanup-timeout"}:
+                raise subprocess.TimeoutExpired("private-marker", 5)
+            if self.fault == "interrupt":
+                raise KeyboardInterrupt
+            if self.fault == "exit":
+                raise subprocess.CalledProcessError(1, "private-marker")
+            if self.fault in {"empty", "malformed"}:
+                return b"" if self.fault == "empty" else b"private-marker"
+            return cid.encode()
+        if op == "ps":
+            assert "--no-trunc" in args
+            filters = [args[i + 1] for i, a in enumerate(args) if a == "--filter"]
+            if len(filters) == 1 and filters[0].startswith("id="):
+                cid = filters[0][3:]
+                return cid.encode() if cid in self.ids else b""
+            (name,) = [f for f in filters if f.startswith("name=^/") and f.endswith("$")]
+            assert len([f for f in filters if f.startswith("label=")]) == 2
+            if self.fault == "late":
+                return b""
+            matches = [i for i in self.ids if name == f"name=^{self.metadata[i]['Name']}$"]
+            if self.fault == "multiple":
+                matches.append("e" * 64)
+            return "\n".join(matches).encode()
+
+        cid = args[-1]
+        assert cid in self.ids
+        if args[:2] == ("container", "inspect"):
+            self.inspected.append(cid)
+            info = json.loads(json.dumps(self.metadata[cid]))
+            if self.fault in {"owner", "role"}:
+                label = info["Config"]["Labels"][fixtures.LABEL]
+                info["Config"]["Labels"][fixtures.LABEL] = (
+                    "different-practice" if self.fault == "owner" else label + "-regression"
+                )
+            if self.fault == "nonce":
+                del info["Config"]["Labels"][fixtures.LABEL + ".acquisition"]
+            if self.fault == "image":
+                info["Config"]["Image"] = "other"
+            if self.fault == "changed":
+                info["Id"] = "e" * 64
+            if self.fault == "name":
+                info["Name"] = "/wrong"
+            if self.fault == "port":
+                info["HostConfig"]["PortBindings"]["6379/tcp"][0]["HostIp"] = "0.0.0.0"
+            return json.dumps([info]).encode()
+        if op == "start":
+            self.started.append(cid)
+            if self.fault == "start-mismatch":
+                return b"f" * 64
+            if self.fault == "start":
+                raise subprocess.TimeoutExpired("private-marker", 5)
+            return cid.encode()
+        assert args == ("rm", "--force", cid)
+        self.removed.append(cid)
+        if self.fault == "cleanup-timeout":
+            raise subprocess.TimeoutExpired("private-marker", 5)
+        if self.fault != "still-present":
+            self.ids.remove(cid)
+        return cid.encode()
+
+
+@pytest.mark.parametrize(
+    ("fault", "error"),
+    [
+        ("before", subprocess.TimeoutExpired),
+        ("lost", subprocess.TimeoutExpired),
+        ("exit", subprocess.CalledProcessError),
+        ("interrupt", KeyboardInterrupt),
+        ("start", subprocess.TimeoutExpired),
+        ("start-mismatch", ValueError),
+        ("malformed", ValueError),
+        ("empty", ValueError),
+    ],
+)
+def test_acquisition_failure(fault: str, error: type[BaseException]) -> None:
+    engine = _Docker(fault)
+    with patch.object(fixtures, "docker", engine), patch.object(fixtures, "inspect_fixture"):
+        with pytest.raises(error) as failure:
+            with service("practice"):
+                pytest.fail("unverified service yielded")
+    assert not engine.ids
+    assert len(engine.removed) == int(fault != "before")
+    assert len(engine.started) == int(fault.startswith("start"))
+    assert "private-marker" not in str(failure.value)
+    if fault == "before":
+        assert "Browser Redis cleanup unverified" in failure.value.__notes__
+    else:
+        assert not getattr(failure.value, "__notes__", [])
+
+
+def test_second_acquisition_lost_and_sequential_reuse() -> None:
+    engine = _Docker()
+    with patch.object(fixtures, "docker", engine), patch.object(fixtures, "inspect_fixture"):
+        with pytest.raises(subprocess.TimeoutExpired):
+            with service("regression"):
+                engine.fault = "lost"
+                with service("practice"):
+                    pytest.fail("unverified service yielded")
+        assert not engine.ids
+        engine.fault = ""
+        with service("practice"):
+            pass
+    assert len(set(engine.names)) == len(engine.removed) == 3
+    assert not engine.ids
+
+
+@pytest.mark.parametrize("fault", ["multiple", "late", "cleanup-timeout"])
+def test_uncertain_cleanup_preserves_primary_failure(fault: str) -> None:
+    engine = _Docker(fault)
+    with (
+        patch.object(fixtures, "docker", engine),
+        pytest.raises(subprocess.TimeoutExpired) as failure,
+    ):
+        with service("practice"):
+            pytest.fail("unverified service yielded")
+    assert failure.value.__notes__ == ["Browser Redis cleanup unverified"]
+    assert "private-marker" not in str(failure.value)
+    if fault != "cleanup-timeout":
+        assert not engine.inspected and not engine.removed
+
+
+@pytest.mark.parametrize("fault", ["owner", "role", "nonce", "image", "changed", "name", "port"])
+@pytest.mark.parametrize("stage", ["create", "cleanup"])
+def test_mismatched_metadata_never_authorizes_removal(fault: str, stage: str) -> None:
+    engine = _Docker(fault if stage == "create" else "")
+    with patch.object(fixtures, "docker", engine), patch.object(fixtures, "inspect_fixture"):
+        with pytest.raises((ValueError, RuntimeError), match="Browser Redis"):
+            with service("practice"):
+                assert stage == "cleanup"
+                engine.fault = fault
+    assert not engine.removed
+    assert len(engine.started) == int(stage == "cleanup")
+
+
+def test_cleanup_requires_verified_absence() -> None:
+    engine = _Docker("still-present")
+    with patch.object(fixtures, "docker", engine), patch.object(fixtures, "inspect_fixture"):
+        with pytest.raises(RuntimeError, match="Browser Redis cleanup unverified"):
+            with service("practice"):
+                pass

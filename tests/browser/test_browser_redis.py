@@ -30,9 +30,8 @@ def _identity(raw: bytes) -> str:
     return raw.decode("ascii").strip()
 
 
-def _owned(name: str, owner: str, expected: str | None, *, starting: bool) -> str:
-    # Never inspect a name or trust a partial ID from the launch response.
-    matches = fixtures.docker(
+def _lookup(name: str, owner: str) -> bytes:
+    return fixtures.docker(
         "ps",
         "-aq",
         "--no-trunc",
@@ -43,12 +42,13 @@ def _owned(name: str, owner: str, expected: str | None, *, starting: bool) -> st
         "--filter",
         f"label={ACQUISITION}={name}",
     )
-    cid = _identity(matches)
-    if expected is not None and cid != expected:
-        raise ValueError("Browser Redis identity changed")
+
+
+def _matches(name: str, owner: str, cid: str, *, starting: bool) -> bool:
+    # Never inspect a name or trust a partial ID from the launch response.
     (info,) = json.loads(fixtures.docker("container", "inspect", cid))
     config, host = info["Config"], info["HostConfig"]
-    if not (
+    return bool(
         info["Id"] == cid
         and info["Name"] == "/" + name
         and config["Image"] == fixtures.IMAGE
@@ -62,13 +62,15 @@ def _owned(name: str, owner: str, expected: str | None, *, starting: bool) -> st
         and not host.get("Mounts")
         and not host.get("Privileged")
         and (not starting or info["State"]["Status"] == "created")
-    ):
-        raise ValueError("Browser Redis ownership unverified")
-    return cid
+    )
 
 
 @contextmanager
 def service(role: str) -> Iterator[str]:
+    tag = {"regression": "REGRESSION", "practice": "PRACTICE"}.get(role)
+    if tag is None:
+        raise ValueError("Browser Redis role invalid")
+    diagnostic = f"Browser Redis fixture role={tag} phase="
     owner = f"{OWNER}-{role}"
     name = "prufai-redis-" + secrets.token_hex(16)
     container = None
@@ -76,6 +78,7 @@ def service(role: str) -> Iterator[str]:
     try:
         try:
             # A late create cannot start Redis. Acquire a verified ID before starting.
+            phase = "CREATE"
             container = _identity(
                 fixtures.docker(
                     "create",
@@ -93,10 +96,17 @@ def service(role: str) -> Iterator[str]:
                     fixtures.IMAGE,
                 )
             )
-            _owned(name, owner, container, starting=True)
+            phase = "LOOKUP"
+            if _identity(_lookup(name, owner)) != container:
+                raise ValueError
+            phase = "INSPECT"
+            if not _matches(name, owner, container, starting=True):
+                raise ValueError
+            phase = "START"
             if _identity(fixtures.docker("start", container)) != container:
                 raise ValueError("Browser Redis start identity changed")
             # Only wait for the newly launched service, never retry a journey.
+            phase = "READINESS"
             deadline = time.monotonic() + 15
             while True:
                 try:
@@ -106,15 +116,15 @@ def service(role: str) -> Iterator[str]:
                     if time.monotonic() >= deadline:
                         raise
         except subprocess.TimeoutExpired as exc:
-            raise subprocess.TimeoutExpired("Browser Redis fixture", exc.timeout) from None
+            raise subprocess.TimeoutExpired(diagnostic + phase, exc.timeout) from None
         except subprocess.CalledProcessError as exc:
-            raise subprocess.CalledProcessError(exc.returncode, "Browser Redis fixture") from None
+            raise subprocess.CalledProcessError(exc.returncode, diagnostic + phase) from None
         except RedisError:
-            raise RedisError("Browser Redis readiness failed") from None
+            raise RedisError(diagnostic + phase) from None
         except OSError:
-            raise OSError("Browser Redis acquisition failed") from None
+            raise OSError(diagnostic + phase) from None
         except (ValueError, KeyError, TypeError, IndexError):
-            raise ValueError("Browser Redis acquisition failed") from None
+            raise ValueError(diagnostic + phase) from None
         yield container
     except BaseException as exc:
         failure = exc
@@ -122,11 +132,32 @@ def service(role: str) -> Iterator[str]:
     finally:
         try:
             # Even an empty lookup after a timeout cannot rule out late creation.
-            cid = _owned(name, owner, container, starting=False)
-            if _identity(fixtures.docker("rm", "--force", cid)) != cid:
-                raise RuntimeError(UNVERIFIED)
+            reason = "LOOKUP_FAILED"
+            matches = _lookup(name, owner)
+            if not matches:
+                reason = "NO_MATCH"
+                raise ValueError
+            if len(matches.splitlines()) > 1:
+                reason = "MULTIPLE_MATCHES"
+                raise ValueError
+            reason = "INVALID_ID"
+            cid = _identity(matches)
+            if container is not None and cid != container:
+                reason = "IDENTITY_MISMATCH"
+                raise ValueError
+            reason = "INSPECT_FAILED"
+            if not _matches(name, owner, cid, starting=False):
+                reason = "OWNERSHIP_REFUSED"
+                raise ValueError
+            reason = "REMOVE_FAILED"
+            removed = fixtures.docker("rm", "--force", cid)
+            reason = "ACK_MISMATCH"
+            if _identity(removed) != cid:
+                raise ValueError
+            reason = "ABSENCE_CHECK_FAILED"
             if fixtures.docker("ps", "-aq", "--no-trunc", "--filter", f"id={cid}").strip():
-                raise RuntimeError(UNVERIFIED)
+                reason = "STILL_PRESENT"
+                raise ValueError
         except (
             RuntimeError,
             ValueError,
@@ -136,9 +167,10 @@ def service(role: str) -> Iterator[str]:
             OSError,
             subprocess.SubprocessError,
         ):
+            message = f"{UNVERIFIED} role={tag} reason={reason}"
             if failure is None:
-                raise RuntimeError(UNVERIFIED) from None
-            failure.add_note(UNVERIFIED)
+                raise RuntimeError(message) from None
+            failure.add_note(message)
 
 
 def test_dedicated_budgets_and_cleanup() -> None:
@@ -384,7 +416,9 @@ def test_acquisition_failure(fault: str, error: type[BaseException]) -> None:
     assert len(engine.started) == int(fault.startswith("start"))
     assert "private-marker" not in str(failure.value)
     if fault == "before":
-        assert "Browser Redis cleanup unverified" in failure.value.__notes__
+        assert failure.value.__notes__ == [
+            "Browser Redis cleanup unverified role=PRACTICE reason=NO_MATCH"
+        ]
     else:
         assert not getattr(failure.value, "__notes__", [])
 
@@ -414,7 +448,14 @@ def test_uncertain_cleanup_preserves_primary_failure(fault: str) -> None:
     ):
         with service("practice"):
             pytest.fail("unverified service yielded")
-    assert failure.value.__notes__ == ["Browser Redis cleanup unverified"]
+    reason = {
+        "multiple": "MULTIPLE_MATCHES",
+        "late": "NO_MATCH",
+        "cleanup-timeout": "REMOVE_FAILED",
+    }[fault]
+    assert failure.value.__notes__ == [
+        f"Browser Redis cleanup unverified role=PRACTICE reason={reason}"
+    ]
     assert "private-marker" not in str(failure.value)
     if fault != "cleanup-timeout":
         assert not engine.inspected and not engine.removed
@@ -436,6 +477,102 @@ def test_mismatched_metadata_never_authorizes_removal(fault: str, stage: str) ->
 def test_cleanup_requires_verified_absence() -> None:
     engine = _Docker("still-present")
     with patch.object(fixtures, "docker", engine), patch.object(fixtures, "inspect_fixture"):
-        with pytest.raises(RuntimeError, match="Browser Redis cleanup unverified"):
+        with pytest.raises(
+            RuntimeError,
+            match="^Browser Redis cleanup unverified role=PRACTICE reason=STILL_PRESENT$",
+        ):
             with service("practice"):
                 pass
+
+
+@pytest.mark.parametrize("role", ["regression", "practice"])
+@pytest.mark.parametrize("phase", ["CREATE", "LOOKUP", "INSPECT", "START", "READINESS"])
+def test_acquisition_diagnostic(role: str, phase: str) -> None:
+    engine = _Docker()
+    canary = secrets.token_hex(16)
+    timeout = subprocess.TimeoutExpired(canary, 5, output=canary.encode(), stderr=canary.encode())
+    fired = False
+
+    def command(*args: str) -> bytes:
+        nonlocal fired
+        if not fired and args[0] == {"LOOKUP": "ps", "INSPECT": "container"}.get(
+            phase, phase.lower()
+        ):
+            fired = True
+            raise timeout
+        return engine(*args)
+
+    with (
+        patch.object(fixtures, "docker", command),
+        patch.object(fixtures, "inspect_fixture", side_effect=timeout),
+        pytest.raises(subprocess.TimeoutExpired) as failure,
+    ):
+        with service(role):
+            pytest.fail("unverified service yielded")
+    exc = failure.value
+    assert exc.cmd == f"Browser Redis fixture role={role.upper()} phase={phase}"
+    assert exc.timeout == 5 and exc.output is None and exc.stderr is None
+    assert canary not in str(exc)
+    assert not engine.ids
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "LOOKUP_FAILED",
+        "NO_MATCH",
+        "MULTIPLE_MATCHES",
+        "INVALID_ID",
+        "IDENTITY_MISMATCH",
+        "INSPECT_FAILED",
+        "OWNERSHIP_REFUSED",
+        "REMOVE_FAILED",
+        "ACK_MISMATCH",
+        "ABSENCE_CHECK_FAILED",
+        "STILL_PRESENT",
+    ],
+)
+def test_nested_cleanup_diagnostic(reason: str) -> None:
+    engine = _Docker()
+    canary = secrets.token_hex(16)
+    error = subprocess.CalledProcessError(1, canary, stderr=canary.encode())
+    with (
+        patch.object(fixtures, "docker", wraps=engine) as docker,
+        patch.object(fixtures, "inspect_fixture"),
+        pytest.raises(subprocess.TimeoutExpired) as failure,
+    ):
+        with service("regression") as first:
+            cid = first.encode()
+            info = json.dumps([engine.metadata[first]]).encode()
+            replies = {
+                "LOOKUP_FAILED": [error],
+                "NO_MATCH": [b""],
+                "MULTIPLE_MATCHES": [cid + b"\n" + cid],
+                "INVALID_ID": [canary.encode()],
+                "IDENTITY_MISMATCH": [b"f" * 64],
+                "INSPECT_FAILED": [cid, error],
+                "OWNERSHIP_REFUSED": [cid, info.replace(cid, b"f" * 64)],
+                "REMOVE_FAILED": [cid, info, error],
+                "ACK_MISMATCH": [cid, info, canary.encode()],
+                "ABSENCE_CHECK_FAILED": [cid, info, cid, error],
+                "STILL_PRESENT": [cid, info, cid, cid],
+            }
+            docker.side_effect = replies[reason]
+            with patch.object(fixtures, "docker", _Docker("before")), service("practice"):
+                pytest.fail("unverified service yielded")
+    assert failure.value.cmd == "Browser Redis fixture role=PRACTICE phase=CREATE"
+    assert failure.value.timeout == 5
+    assert failure.value.__notes__ == [
+        "Browser Redis cleanup unverified role=PRACTICE reason=NO_MATCH",
+        f"Browser Redis cleanup unverified role=REGRESSION reason={reason}",
+    ]
+
+
+def test_reject_unknown_diagnostic_role() -> None:
+    with (
+        patch.object(fixtures, "docker") as docker,
+        pytest.raises(ValueError, match="^Browser Redis role invalid$"),
+    ):
+        with service(secrets.token_hex(16)):
+            pytest.fail("unverified service yielded")
+    docker.assert_not_called()

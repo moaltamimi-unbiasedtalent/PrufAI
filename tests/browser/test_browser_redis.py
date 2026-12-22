@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import calendar
 import json
+import os
 import re
 import secrets
+import selectors
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
+from datetime import datetime
 from typing import Iterator
 from unittest.mock import patch
 
@@ -65,8 +70,191 @@ def _matches(name: str, owner: str, cid: str, *, starting: bool) -> bool:
     )
 
 
+# Defer the single observation until both nested fixture cleanups have finished.
+_observers: ContextVar[ExitStack | None] = ContextVar("redis_observers", default=None)
+_NS = 1_000_000_000
+_CAPTURE_LIMIT = 16384
+
+
+def _read_observation(deadline: int, *args: str) -> bytes:
+    """One read-only call. Bound both pipes during capture, including a stalled writer."""
+    now = time.monotonic_ns()
+    end = min(deadline, now + _NS // 4)
+    if now >= end:
+        raise TimeoutError
+    with subprocess.Popen(
+        ["docker", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as child:
+        try:
+            assert child.stdout and child.stderr
+            data = bytearray()
+            with selectors.DefaultSelector() as streams:
+                streams.register(child.stdout, selectors.EVENT_READ)
+                streams.register(child.stderr, selectors.EVENT_READ)
+                while streams.get_map():
+                    left = end - time.monotonic_ns()
+                    if left <= 0 or not (ready := streams.select(left / _NS)):
+                        raise TimeoutError
+                    for key, _ in ready:
+                        part = os.read(key.fd, _CAPTURE_LIMIT + 1 - len(data))
+                        if not part:
+                            streams.unregister(key.fd)
+                        elif key.fileobj is child.stderr or len(data) + len(part) > _CAPTURE_LIMIT:
+                            raise ValueError
+                        else:
+                            data.extend(part)
+            if child.wait(timeout=max(0, end - time.monotonic_ns()) / _NS):
+                raise ValueError
+            if time.monotonic_ns() > end:
+                raise TimeoutError
+            return bytes(data)
+        finally:
+            # Popen's context manager waits for this child even on timeout or overflow.
+            if child.poll() is None:
+                child.kill()
+
+
+def _engine_time(raw: bytes) -> int:
+    stamp = raw.decode("ascii")
+    match = re.fullmatch(
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+        r"(?:\.([0-9]{1,9}))?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\n",
+        stamp,
+    )
+    if not match:
+        raise ValueError
+    dt = datetime.fromisoformat(match[1] + match[3].replace("Z", "+00:00"))
+    return calendar.timegm(dt.utctimetuple()) * _NS + int((match[2] or "").ljust(9, "0"))
+
+
+def _history(
+    deadline: int, lower: int, upper: int, name: str, owner: str, *, pulls: bool
+) -> set[str]:
+    def timestamp(ns: int) -> str:
+        return f"{ns // _NS}.{ns % _NS:09}"
+
+    fields = ["{{.TimeNano}}", "{{json .Action}}", "{{json .Actor.ID}}"]
+    filters = ["type=image", "event=pull"]
+    if not pulls:
+        filters = [
+            "type=container",
+            f"label={fixtures.LABEL}={owner}",
+            f"label={ACQUISITION}={name}",
+            "event=create",
+            "event=start",
+            "event=die",
+            "event=destroy",
+        ]
+        for key in ("name", "image", fixtures.LABEL, ACQUISITION):
+            fields.append('{{json (index .Actor.Attributes "' + key + '")}}')
+    raw = _read_observation(
+        deadline,
+        "events",
+        "--since",
+        timestamp(lower),
+        "--until",
+        timestamp(upper),
+        *(arg for item in filters for arg in ("--filter", item)),
+        "--format",
+        "[" + ",".join(fields) + "]",
+    )
+    rows = raw.splitlines()
+    if not raw.endswith(b"\n") or len(rows) >= 256:
+        return set()
+    seen: set[str] = set()
+    lifecycle = ("create", "start", "die", "destroy")
+    last = -1
+    identity = None
+    previous = lower
+    repository, _, digest = fixtures.IMAGE.partition("@")
+    normalized = repository.rsplit(":", 1)[0] + "@" + digest
+    for line in rows:
+        row = json.loads(line)
+        if not isinstance(row, list) or len(row) != (3 if pulls else 7):
+            raise ValueError
+        when, action, actor, *attrs = row
+        if type(when) is not int or not all(type(v) is str for v in row[1:]):
+            raise ValueError
+        if not lower <= when <= upper:
+            continue
+        if pulls:
+            if action != "pull":
+                raise ValueError
+            if actor in (fixtures.IMAGE, normalized):
+                seen.add("pull")
+            continue
+        if attrs != [name, fixtures.IMAGE, owner, name]:
+            continue
+        if not re.fullmatch("[a-f0-9]{64}", actor):
+            raise ValueError
+        index = lifecycle.index(action)
+        if identity not in (None, actor) or index <= last or when < previous:
+            return set()
+        identity, last, previous = actor, index, when
+        seen.add(action)
+    return seen
+
+
+def _observed(name: str, owner: str, started: int) -> set[str]:
+    if not started:
+        return set()
+    deadline = time.monotonic_ns() + _NS
+    seen: set[str] = set()
+    with suppress(Exception):
+        cutoff = _engine_time(_read_observation(deadline, "info", "--format", "{{.SystemTime}}"))
+        elapsed = time.monotonic_ns() - started
+        if 0 < elapsed <= 30 * _NS and cutoff > elapsed:
+            seen.add("clock")
+            # Fixed engine-clock window. A digest pull cannot identify its requester.
+            for pulls in (False, True):
+                with suppress(Exception):
+                    seen.update(
+                        _history(deadline, cutoff - elapsed, cutoff, name, owner, pulls=pulls)
+                    )
+    with suppress(Exception):
+        local = _read_observation(
+            deadline, "image", "inspect", "--format", "{{.Id}}", fixtures.IMAGE
+        )
+        if re.fullmatch(rb"sha256:[0-9a-f]{64}\n", local):
+            seen.add("image")
+    return seen
+
+
+def _note_observation(
+    failure: subprocess.TimeoutExpired, name: str, owner: str, started: int
+) -> None:
+    # Render only fixed positive signals. Silence cannot rule out late creation.
+    seen: set[str] = set()
+    with suppress(Exception):
+        seen = _observed(name, owner, started)
+    with suppress(Exception):
+        note = "Browser Redis observation"
+        for key, yes in (
+            ("clock", "READ"),
+            ("image", "RESOLVED"),
+            ("create", "SEEN"),
+            ("start", "SEEN"),
+            ("die", "SEEN"),
+            ("destroy", "SEEN"),
+            ("pull", "SEEN"),
+        ):
+            note += f" {'exit' if key == 'die' else key}={yes if key in seen else 'UNKNOWN'}"
+        failure.add_note(note)
+
+
 @contextmanager
 def service(role: str) -> Iterator[str]:
+    with ExitStack() as stack:
+        pending = _observers.get()
+        if pending is None:
+            pending = stack
+            stack.callback(_observers.reset, _observers.set(pending))
+        with _owned_service(role, pending) as container:
+            yield container
+
+
+@contextmanager
+def _owned_service(role: str, pending: ExitStack) -> Iterator[str]:
     tag = {"regression": "REGRESSION", "practice": "PRACTICE"}.get(role)
     if tag is None:
         raise ValueError("Browser Redis role invalid")
@@ -79,6 +267,9 @@ def service(role: str) -> Iterator[str]:
         try:
             # A late create cannot start Redis. Acquire a verified ID before starting.
             phase = "CREATE"
+            started = 0
+            with suppress(Exception):
+                started = time.monotonic_ns()
             container = _identity(
                 fixtures.docker(
                     "create",
@@ -116,7 +307,10 @@ def service(role: str) -> Iterator[str]:
                     if time.monotonic() >= deadline:
                         raise
         except subprocess.TimeoutExpired as exc:
-            raise subprocess.TimeoutExpired(diagnostic + phase, exc.timeout) from None
+            timeout = subprocess.TimeoutExpired(diagnostic + phase, exc.timeout)
+            if phase == "CREATE":
+                pending.callback(_note_observation, timeout, name, owner, started)
+            raise timeout from None
         except subprocess.CalledProcessError as exc:
             raise subprocess.CalledProcessError(exc.returncode, diagnostic + phase) from None
         except RedisError:
@@ -295,6 +489,11 @@ def test_refuse_unverified_ports_and_identity() -> None:
             fixtures.inspect_fixture(OWNER, "practice", container)
 
 
+@pytest.fixture
+def offline_observer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys.modules[__name__], "_read_observation", lambda *_: b"")
+
+
 class _Docker:
     """Model daemon state independently of what the CLI manages to return."""
 
@@ -405,6 +604,7 @@ class _Docker:
         ("empty", ValueError),
     ],
 )
+@pytest.mark.usefixtures("offline_observer")
 def test_acquisition_failure(fault: str, error: type[BaseException]) -> None:
     engine = _Docker(fault)
     with patch.object(fixtures, "docker", engine), patch.object(fixtures, "inspect_fixture"):
@@ -417,12 +617,16 @@ def test_acquisition_failure(fault: str, error: type[BaseException]) -> None:
     assert "private-marker" not in str(failure.value)
     if fault == "before":
         assert failure.value.__notes__ == [
-            "Browser Redis cleanup unverified role=PRACTICE reason=NO_MATCH"
+            "Browser Redis cleanup unverified role=PRACTICE reason=NO_MATCH",
+            _UNKNOWN,
         ]
+    elif fault == "lost":
+        assert failure.value.__notes__ == [_UNKNOWN]
     else:
         assert not getattr(failure.value, "__notes__", [])
 
 
+@pytest.mark.usefixtures("offline_observer")
 def test_second_acquisition_lost_and_sequential_reuse() -> None:
     engine = _Docker()
     with patch.object(fixtures, "docker", engine), patch.object(fixtures, "inspect_fixture"):
@@ -440,6 +644,7 @@ def test_second_acquisition_lost_and_sequential_reuse() -> None:
 
 
 @pytest.mark.parametrize("fault", ["multiple", "late", "cleanup-timeout"])
+@pytest.mark.usefixtures("offline_observer")
 def test_uncertain_cleanup_preserves_primary_failure(fault: str) -> None:
     engine = _Docker(fault)
     with (
@@ -454,7 +659,8 @@ def test_uncertain_cleanup_preserves_primary_failure(fault: str) -> None:
         "cleanup-timeout": "REMOVE_FAILED",
     }[fault]
     assert failure.value.__notes__ == [
-        f"Browser Redis cleanup unverified role=PRACTICE reason={reason}"
+        f"Browser Redis cleanup unverified role=PRACTICE reason={reason}",
+        _UNKNOWN,
     ]
     assert "private-marker" not in str(failure.value)
     if fault != "cleanup-timeout":
@@ -487,6 +693,7 @@ def test_cleanup_requires_verified_absence() -> None:
 
 @pytest.mark.parametrize("role", ["regression", "practice"])
 @pytest.mark.parametrize("phase", ["CREATE", "LOOKUP", "INSPECT", "START", "READINESS"])
+@pytest.mark.usefixtures("offline_observer")
 def test_acquisition_diagnostic(role: str, phase: str) -> None:
     engine = _Docker()
     canary = secrets.token_hex(16)
@@ -532,6 +739,7 @@ def test_acquisition_diagnostic(role: str, phase: str) -> None:
         "STILL_PRESENT",
     ],
 )
+@pytest.mark.usefixtures("offline_observer")
 def test_nested_cleanup_diagnostic(reason: str) -> None:
     engine = _Docker()
     canary = secrets.token_hex(16)
@@ -565,6 +773,7 @@ def test_nested_cleanup_diagnostic(reason: str) -> None:
     assert failure.value.__notes__ == [
         "Browser Redis cleanup unverified role=PRACTICE reason=NO_MATCH",
         f"Browser Redis cleanup unverified role=REGRESSION reason={reason}",
+        _UNKNOWN,
     ]
 
 
@@ -576,3 +785,187 @@ def test_reject_unknown_diagnostic_role() -> None:
         with service(secrets.token_hex(16)):
             pytest.fail("unverified service yielded")
     docker.assert_not_called()
+
+
+_UNKNOWN = (
+    "Browser Redis observation clock=UNKNOWN image=UNKNOWN create=UNKNOWN start=UNKNOWN "
+    "exit=UNKNOWN destroy=UNKNOWN pull=UNKNOWN"
+)
+
+
+@pytest.mark.parametrize("role", ["regression", "practice"])
+@pytest.mark.parametrize("case", ["removed", "visible", "late", "after-cutoff", "denied"])
+def test_create_observation(role: str, case: str) -> None:
+    engine = _Docker("lost" if case == "visible" else "before")
+    marker = secrets.token_hex(16)
+    calls: list[str] = []
+    name = ""
+    cutoff = 1767225600123456789
+
+    def command(*args: str) -> bytes:
+        nonlocal name
+        calls.append(args[0])
+        if args[0] == "create":
+            name = args[args.index("--name") + 1]
+        return engine(*args)
+
+    deadlines: list[int] = []
+
+    def read(deadline: int, *args: str) -> bytes:
+        deadlines.append(deadline)
+        calls.append(args[0])
+        if case == "denied":
+            raise PermissionError(marker)
+        if args[0] == "info":
+            return b"2026-01-01T01:00:00.123456789+01:00\n"
+        if args[0] == "image":
+            return b"sha256:" + b"1" * 64 + b"\n"
+        if "type=image" in args:
+            return b""
+        when = cutoff + (1 if case == "after-cutoff" else -1)
+        actions = ["create"] if case == "late" else ["create", "destroy"]
+        return b"".join(
+            (
+                json.dumps(
+                    [when + i, action, "a" * 64, name, fixtures.IMAGE, f"{OWNER}-{role}", name]
+                )
+                + "\n"
+            ).encode()
+            for i, action in enumerate(actions)
+        )
+
+    with (
+        patch.object(fixtures, "docker", command),
+        patch.object(sys.modules[__name__], "_read_observation", read),
+        pytest.raises(subprocess.TimeoutExpired) as failure,
+    ):
+        with service(role):
+            pytest.fail("unverified service yielded")
+    exc = failure.value
+    assert exc.cmd == f"Browser Redis fixture role={role.upper()} phase=CREATE"
+    assert exc.timeout == 5 and exc.output is None and exc.stderr is None
+    expected = _UNKNOWN
+    if case != "denied":
+        expected = expected.replace("clock=UNKNOWN image=UNKNOWN", "clock=READ image=RESOLVED")
+        if case != "after-cutoff":
+            expected = expected.replace("create=UNKNOWN", "create=SEEN")
+        if case in ("removed", "visible"):
+            expected = expected.replace("destroy=UNKNOWN", "destroy=SEEN")
+    cleanup = [] if case == "visible" else [f"{UNVERIFIED} role={role.upper()} reason=NO_MATCH"]
+    assert getattr(exc, "__notes__", []) == [*cleanup, expected]
+    assert marker not in str(exc)
+    before = ["create", "ps"]
+    if case == "visible":
+        before += ["container", "rm", "ps"]
+    probes = ["info", "image"] if case == "denied" else ["info", "events", "events", "image"]
+    assert calls == before + probes
+    assert len(set(deadlines)) == 1
+    assert not engine.ids and not engine.started
+
+
+def test_observation_matching_and_event_limits() -> None:
+    def history(*rows: list[object], pulls: bool = False, tail: bytes = b"") -> set[str]:
+        data = b"".join(json.dumps(row).encode() + b"\n" for row in rows) + tail
+        with patch.object(sys.modules[__name__], "_read_observation", return_value=data):
+            return _history(100, 1, 10, "target", "owner", pulls=pulls)
+
+    pin = fixtures.IMAGE
+    row: list[object] = [2, "create", "a" * 64, "target", pin, "owner", "target"]
+    life = [
+        [i, action, *row[2:]] for i, action in enumerate(("create", "start", "die", "destroy"), 2)
+    ]
+    assert history(*life) == {"create", "start", "die", "destroy"}
+    for index in (3, 4, 5, 6):
+        other = row.copy()
+        other[index] = "foreign"
+        assert not history(other)
+    assert not history([0, *row[1:]], [11, *row[1:]])
+    assert not history(row, row)
+    assert not history(life[-1], life[0])
+    assert not history(row, [1, "destroy", *row[2:]])
+    assert not history(row, [3, "destroy", "b" * 64, *row[3:]])
+    assert not history(row, tail=b"partial")
+    with pytest.raises(ValueError):
+        history(row, tail=b"malformed\n")
+    for ref in (pin, pin.replace(":7@", "@")):
+        assert history([1, "pull", ref], pulls=True) == {"pull"}
+    for ref in ("other/" + pin, pin + "0", pin.split("@")[0], pin.replace(":7@", ":8@")):
+        assert not history([2, "pull", ref], pulls=True)
+    assert not history(*([[2, "pull", pin]] * 256), pulls=True)
+
+
+@pytest.mark.parametrize("fault", ["no-clock", "zone", "late", "timeout", "missing", "observer"])
+def test_observation_unknown_preserves_primary(fault: str) -> None:
+    canary = secrets.token_hex(16)
+    error = subprocess.TimeoutExpired("Browser Redis fixture role=PRACTICE phase=CREATE", 5)
+    error.add_note("cleanup")
+    started = time.monotonic_ns() - (31 * _NS if fault == "late" else 0)
+
+    def read(deadline: int, *args: str) -> bytes:
+        if fault == "timeout":
+            raise subprocess.TimeoutExpired(canary, 0.25, stderr=canary.encode())
+        if args[0] == "info":
+            if fault == "no-clock":
+                return canary.encode()
+            if fault == "zone":
+                return b"2026-01-01T00:00:00\n"
+            return b"2026-01-01T00:00:00Z\n"
+        if args[0] == "image":
+            raise FileNotFoundError(canary)
+        return b""
+
+    with patch.object(sys.modules[__name__], "_read_observation", read):
+        if fault == "observer":
+            with patch.object(sys.modules[__name__], "_observed", side_effect=RuntimeError(canary)):
+                _note_observation(error, canary, canary, started)
+        else:
+            _note_observation(error, canary, canary, started)
+    expected = _UNKNOWN.replace("clock=UNKNOWN", "clock=READ") if fault == "missing" else _UNKNOWN
+    assert error.__notes__ == ["cleanup", expected]
+    assert error.timeout == 5 and error.stderr is None and error.stdout is None
+
+
+def test_observation_only_on_create_timeout() -> None:
+    with patch.object(sys.modules[__name__], "_read_observation") as observe:
+        with patch.object(fixtures, "docker", _Docker()), patch.object(fixtures, "inspect_fixture"):
+            with service("practice"):
+                pass
+        for fault in ("start", "exit"):
+            with (
+                patch.object(fixtures, "docker", _Docker(fault)),
+                pytest.raises(subprocess.SubprocessError),
+            ):
+                with service("regression"):
+                    pytest.fail("unverified service yielded")
+        observe.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["overflow", "stderr", "exit", "stall", "expired"])
+def test_observation_bounded_capture_and_reaping(fault: str) -> None:
+    # Private child, no Docker. A stalled producer must not block draining either pipe.
+    script = {
+        "overflow": "import os; os.write(1, b'x' * 65536)",
+        "stderr": "import os; os.write(2, b'x' * 65536)",
+        "exit": "raise SystemExit(1)",
+        "stall": "import threading; threading.Event().wait()",
+        "expired": "",
+    }[fault]
+    popen = subprocess.Popen
+    children: list[subprocess.Popen[bytes]] = []
+
+    def launch(args: list[str], **kwargs: int) -> subprocess.Popen[bytes]:
+        child = popen(
+            [sys.executable, "-I", "-S", "-c", script],
+            stdin=kwargs["stdin"],
+            stdout=kwargs["stdout"],
+            stderr=kwargs["stderr"],
+        )
+        children.append(child)
+        return child
+
+    deadline = time.monotonic_ns() + (0 if fault == "expired" else _NS)
+    expected = TimeoutError if fault in ("expired", "stall") else ValueError
+    with patch.object(subprocess, "Popen", launch), pytest.raises(expected):
+        _read_observation(deadline, "info")
+    assert len(children) == int(fault != "expired")
+    assert all(p.returncode is not None for p in children)

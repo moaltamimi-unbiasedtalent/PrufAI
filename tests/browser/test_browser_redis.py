@@ -14,6 +14,7 @@ import time
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime
+from enum import Enum, auto
 from typing import Iterator
 from unittest.mock import patch
 
@@ -76,6 +77,24 @@ _NS = 1_000_000_000
 _CAPTURE_LIMIT = 16384
 
 
+class _ClockOutcome(Enum):
+    VERIFIED = auto()
+    NO_SAMPLE = auto()
+    PROCESS_IO = auto()
+    DEADLINE = auto()
+    STDERR = auto()
+    OVERFLOW = auto()
+    EXIT = auto()
+    TIMESTAMP = auto()
+    WINDOW = auto()
+    UNKNOWN = auto()
+
+
+class _ObservationRefused(ValueError):
+    def __init__(self, outcome: _ClockOutcome) -> None:
+        self.outcome = outcome
+
+
 def _read_observation(deadline: int, *args: str) -> bytes:
     """One read-only call. Bound both pipes during capture, including a stalled writer."""
     now = time.monotonic_ns()
@@ -99,12 +118,14 @@ def _read_observation(deadline: int, *args: str) -> bytes:
                         part = os.read(key.fd, _CAPTURE_LIMIT + 1 - len(data))
                         if not part:
                             streams.unregister(key.fd)
-                        elif key.fileobj is child.stderr or len(data) + len(part) > _CAPTURE_LIMIT:
-                            raise ValueError
+                        elif key.fileobj is child.stderr:
+                            raise _ObservationRefused(_ClockOutcome.STDERR)
+                        elif len(data) + len(part) > _CAPTURE_LIMIT:
+                            raise _ObservationRefused(_ClockOutcome.OVERFLOW)
                         else:
                             data.extend(part)
             if child.wait(timeout=max(0, end - time.monotonic_ns()) / _NS):
-                raise ValueError
+                raise _ObservationRefused(_ClockOutcome.EXIT)
             if time.monotonic_ns() > end:
                 raise TimeoutError
             return bytes(data)
@@ -195,29 +216,47 @@ def _history(
     return seen
 
 
-def _observed(name: str, owner: str, started: int) -> set[str]:
+def _clock_window(deadline: int, started: int) -> tuple[int, int]:
+    raw = _read_observation(deadline, "info", "--format", "{{.SystemTime}}")
+    try:
+        cutoff = _engine_time(raw)
+    except (ValueError, OverflowError):
+        raise _ObservationRefused(_ClockOutcome.TIMESTAMP) from None
+    elapsed = time.monotonic_ns() - started
+    if not (0 < elapsed <= 30 * _NS and cutoff > elapsed):
+        raise _ObservationRefused(_ClockOutcome.WINDOW)
+    return cutoff - elapsed, cutoff
+
+
+def _observed(name: str, owner: str, started: int) -> tuple[set[str], _ClockOutcome]:
     if not started:
-        return set()
+        return set(), _ClockOutcome.NO_SAMPLE
     deadline = time.monotonic_ns() + _NS
     seen: set[str] = set()
-    with suppress(Exception):
-        cutoff = _engine_time(_read_observation(deadline, "info", "--format", "{{.SystemTime}}"))
-        elapsed = time.monotonic_ns() - started
-        if 0 < elapsed <= 30 * _NS and cutoff > elapsed:
-            seen.add("clock")
-            # Fixed engine-clock window. A digest pull cannot identify its requester.
-            for pulls in (False, True):
-                with suppress(Exception):
-                    seen.update(
-                        _history(deadline, cutoff - elapsed, cutoff, name, owner, pulls=pulls)
-                    )
+    try:
+        lower, upper = _clock_window(deadline, started)
+    except _ObservationRefused as refusal:
+        outcome = refusal.outcome
+    except (TimeoutError, subprocess.TimeoutExpired):
+        outcome = _ClockOutcome.DEADLINE
+    except (OSError, subprocess.SubprocessError):
+        outcome = _ClockOutcome.PROCESS_IO
+    except Exception:
+        outcome = _ClockOutcome.UNKNOWN
+    else:
+        outcome = _ClockOutcome.VERIFIED
+        seen.add("clock")
+        # Fixed engine-clock window. A digest pull cannot identify its requester.
+        for pulls in (False, True):
+            with suppress(Exception):
+                seen.update(_history(deadline, lower, upper, name, owner, pulls=pulls))
     with suppress(Exception):
         local = _read_observation(
             deadline, "image", "inspect", "--format", "{{.Id}}", fixtures.IMAGE
         )
         if re.fullmatch(rb"sha256:[0-9a-f]{64}\n", local):
             seen.add("image")
-    return seen
+    return seen, outcome
 
 
 def _note_observation(
@@ -225,8 +264,9 @@ def _note_observation(
 ) -> None:
     # Render only fixed positive signals. Silence cannot rule out late creation.
     seen: set[str] = set()
+    outcome = _ClockOutcome.UNKNOWN
     with suppress(Exception):
-        seen = _observed(name, owner, started)
+        seen, outcome = _observed(name, owner, started)
     with suppress(Exception):
         note = "Browser Redis observation"
         for key, yes in (
@@ -239,7 +279,9 @@ def _note_observation(
             ("pull", "SEEN"),
         ):
             note += f" {'exit' if key == 'die' else key}={yes if key in seen else 'UNKNOWN'}"
-        failure.add_note(note)
+        # Only the enum name crosses the diagnostic boundary, never exception text.
+        category = outcome.name if type(outcome) is _ClockOutcome else "UNKNOWN"
+        failure.add_note(f"{note} clock_outcome={category}")
 
 
 @contextmanager
@@ -618,10 +660,10 @@ def test_acquisition_failure(fault: str, error: type[BaseException]) -> None:
     if fault == "before":
         assert failure.value.__notes__ == [
             "Browser Redis cleanup unverified role=PRACTICE reason=NO_MATCH",
-            _UNKNOWN,
+            _UNKNOWN + " clock_outcome=TIMESTAMP",
         ]
     elif fault == "lost":
-        assert failure.value.__notes__ == [_UNKNOWN]
+        assert failure.value.__notes__ == [_UNKNOWN + " clock_outcome=TIMESTAMP"]
     else:
         assert not getattr(failure.value, "__notes__", [])
 
@@ -660,7 +702,7 @@ def test_uncertain_cleanup_preserves_primary_failure(fault: str) -> None:
     }[fault]
     assert failure.value.__notes__ == [
         f"Browser Redis cleanup unverified role=PRACTICE reason={reason}",
-        _UNKNOWN,
+        _UNKNOWN + " clock_outcome=TIMESTAMP",
     ]
     assert "private-marker" not in str(failure.value)
     if fault != "cleanup-timeout":
@@ -773,7 +815,7 @@ def test_nested_cleanup_diagnostic(reason: str) -> None:
     assert failure.value.__notes__ == [
         "Browser Redis cleanup unverified role=PRACTICE reason=NO_MATCH",
         f"Browser Redis cleanup unverified role=REGRESSION reason={reason}",
-        _UNKNOWN,
+        _UNKNOWN + " clock_outcome=TIMESTAMP",
     ]
 
 
@@ -852,7 +894,8 @@ def test_create_observation(role: str, case: str) -> None:
         if case in ("removed", "visible"):
             expected = expected.replace("destroy=UNKNOWN", "destroy=SEEN")
     cleanup = [] if case == "visible" else [f"{UNVERIFIED} role={role.upper()} reason=NO_MATCH"]
-    assert getattr(exc, "__notes__", []) == [*cleanup, expected]
+    outcome = "PROCESS_IO" if case == "denied" else "VERIFIED"
+    assert getattr(exc, "__notes__", []) == [*cleanup, expected + " clock_outcome=" + outcome]
     assert marker not in str(exc)
     before = ["create", "ps"]
     if case == "visible":
@@ -921,7 +964,15 @@ def test_observation_unknown_preserves_primary(fault: str) -> None:
         else:
             _note_observation(error, canary, canary, started)
     expected = _UNKNOWN.replace("clock=UNKNOWN", "clock=READ") if fault == "missing" else _UNKNOWN
-    assert error.__notes__ == ["cleanup", expected]
+    outcome = {
+        "no-clock": "TIMESTAMP",
+        "zone": "TIMESTAMP",
+        "late": "WINDOW",
+        "timeout": "DEADLINE",
+        "missing": "VERIFIED",
+        "observer": "UNKNOWN",
+    }[fault]
+    assert error.__notes__ == ["cleanup", expected + " clock_outcome=" + outcome]
     assert error.timeout == 5 and error.stderr is None and error.stdout is None
 
 
@@ -969,3 +1020,167 @@ def test_observation_bounded_capture_and_reaping(fault: str) -> None:
         _read_observation(deadline, "info")
     assert len(children) == int(fault != "expired")
     assert all(p.returncode is not None for p in children)
+
+
+@pytest.mark.parametrize(
+    ("case", "outcome"),
+    [
+        ("utc", "VERIFIED"),
+        ("offset", "VERIFIED"),
+        ("empty", "TIMESTAMP"),
+        ("malformed", "TIMESTAMP"),
+        ("precision", "TIMESTAMP"),
+        ("trailing", "TIMESTAMP"),
+        ("permission", "PROCESS_IO"),
+        ("no-client", "PROCESS_IO"),
+        ("invalid-window", "WINDOW"),
+        ("no-sample", "NO_SAMPLE"),
+        ("unexpected", "UNKNOWN"),
+    ],
+)
+def test_clock_outcome(case: str, outcome: str) -> None:
+    marker = secrets.token_hex(16)
+    stamp = b"2026-01-01T00:00:00.123456789Z\n"
+    offset = b"2025-12-31T18:30:00.123456789-05:30\n"
+    assert _engine_time(stamp) == _engine_time(offset) == 1767225600123456789
+    calls: list[str] = []
+
+    def read(deadline: int, *args: str) -> bytes:
+        calls.append(args[0])
+        if args[0] == "image":
+            return b"sha256:" + b"a" * 64 + b"\n"
+        if args[0] == "events":
+            return b""
+        if case == "permission":
+            raise PermissionError(marker)
+        if case == "no-client":
+            raise FileNotFoundError(marker)
+        if case == "unexpected":
+            raise RuntimeError("VERIFIED STDERR DEADLINE " + marker)
+        return {
+            "utc": b"2026-01-01T00:00:00Z\n",
+            "offset": offset,
+            "empty": b"",
+            "malformed": marker.encode(),
+            "precision": stamp.replace(b"9Z", b"90Z"),
+            "trailing": stamp + marker.encode(),
+            "invalid-window": b"1970-01-01T00:00:00Z\n",
+        }[case]
+
+    exc = subprocess.TimeoutExpired("fixture", 5)
+    started = 0 if case == "no-sample" else time.monotonic_ns() - _NS
+    with patch.object(sys.modules[__name__], "_read_observation", read):
+        _note_observation(exc, marker, marker, started)
+    expected = _UNKNOWN
+    probes = [] if case == "no-sample" else ["info", "image"]
+    if probes:
+        expected = expected.replace("image=UNKNOWN", "image=RESOLVED")
+    if outcome == "VERIFIED":
+        expected = expected.replace("clock=UNKNOWN", "clock=READ")
+        probes[1:1] = ["events", "events"]
+    assert calls == probes
+    assert exc.__notes__ == [expected + " clock_outcome=" + outcome]
+    assert marker not in "\n".join(exc.__notes__)
+
+
+@pytest.mark.parametrize(
+    ("case", "outcome"),
+    [
+        ("stderr", "STDERR"),
+        ("overflow", "OVERFLOW"),
+        ("exit", "EXIT"),
+        ("silent-stall", "DEADLINE"),
+        ("valid-stall", "DEADLINE"),
+        ("at-limit", "VERIFIED"),
+        ("late", "DEADLINE"),
+    ],
+)
+def test_clock_capture_outcome(case: str, outcome: str) -> None:
+    marker = secrets.token_hex(16)
+    children: list[subprocess.Popen[bytes]] = []
+    calls: list[str] = []
+    popen = subprocess.Popen
+    capture = _read_observation
+    start = time.monotonic_ns()
+    stamp = b"2026-01-01T00:00:00Z\n"
+
+    def launch(args: list[str], **kwargs: int) -> subprocess.Popen[bytes]:
+        code = "import os, threading;"
+        if case == "overflow":
+            code += "os.write(1, b'x' * 65536);"
+        elif case != "silent-stall":
+            code += f"os.write(1, {stamp!r});"
+        if case == "stderr":
+            code += f"os.write(2, {marker.encode()!r});"
+        if case.endswith("stall"):
+            code += "threading.Event().wait()"
+        if case == "exit":
+            code += "raise SystemExit(1)"
+        child = popen(
+            [sys.executable, "-I", "-S", "-c", code],
+            stdin=kwargs["stdin"],
+            stdout=kwargs["stdout"],
+            stderr=kwargs["stderr"],
+        )
+        children.append(child)
+        return child
+
+    def tick() -> int:
+        # Only simulate the final check, after a successful wait.
+        if children and children[0].returncode == 0:
+            return start + _NS // 4 + int(case == "late")
+        return start
+
+    def read(deadline: int, *args: str) -> bytes:
+        calls.append(args[0])
+        if args[0] == "image":
+            return b"sha256:" + b"b" * 64 + b"\n"
+        if args[0] == "events":
+            return b""
+        if case in ("at-limit", "late"):
+            with patch.object(time, "monotonic_ns", tick):
+                return capture(deadline, *args)
+        return capture(deadline, *args)
+
+    with (
+        patch.object(subprocess, "Popen", launch),
+        patch.object(sys.modules[__name__], "_read_observation", read),
+        patch.object(fixtures, "docker", _Docker("before")),
+        pytest.raises(subprocess.TimeoutExpired) as failure,
+    ):
+        with service("practice"):
+            pytest.fail("unverified service yielded")
+    (child,) = children
+    assert child.returncode is not None
+    assert child.stdout and child.stdout.closed and child.stderr and child.stderr.closed
+    assert failure.value.timeout == 5 and failure.value.output is failure.value.stderr is None
+    expected = _UNKNOWN.replace("image=UNKNOWN", "image=RESOLVED")
+    if outcome == "VERIFIED":
+        expected = expected.replace("clock=UNKNOWN", "clock=READ")
+    assert calls == (
+        ["info", "events", "events", "image"] if outcome == "VERIFIED" else ["info", "image"]
+    )
+    assert failure.value.__notes__ == [
+        f"{UNVERIFIED} role=PRACTICE reason=NO_MATCH",
+        expected + " clock_outcome=" + outcome,
+    ]
+
+
+def test_clock_outcome_privacy_boundary() -> None:
+    marker = secrets.token_hex(16)
+    failure = subprocess.TimeoutExpired("fixture", 5)
+
+    # Model a broken producer with an untrusted name. Never render its value.
+    class Untrusted:
+        name = marker
+
+    with patch.object(sys.modules[__name__], "_observed", return_value=(set(), Untrusted())):
+        _note_observation(failure, marker, marker, time.monotonic_ns())
+
+    def contains_private_data(note: str) -> bool:
+        return marker in note
+
+    unsafe = f"{_UNKNOWN} clock_outcome={Untrusted.name}"
+    assert contains_private_data(unsafe)
+    assert not any(contains_private_data(note) for note in failure.__notes__)
+    assert failure.__notes__ == [_UNKNOWN + " clock_outcome=UNKNOWN"]

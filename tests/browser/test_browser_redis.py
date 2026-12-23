@@ -81,7 +81,11 @@ class _ClockOutcome(Enum):
     VERIFIED = auto()
     NO_SAMPLE = auto()
     PROCESS_IO = auto()
-    DEADLINE = auto()
+    DEADLINE_PRELAUNCH = auto()
+    DEADLINE_STREAMS = auto()
+    DEADLINE_WAIT = auto()
+    DEADLINE_FINAL = auto()
+    SELECT_EMPTY = auto()
     STDERR = auto()
     OVERFLOW = auto()
     EXIT = auto()
@@ -100,7 +104,7 @@ def _read_observation(deadline: int, *args: str) -> bytes:
     now = time.monotonic_ns()
     end = min(deadline, now + _NS // 4)
     if now >= end:
-        raise TimeoutError
+        raise _ObservationRefused(_ClockOutcome.DEADLINE_PRELAUNCH)
     with subprocess.Popen(
         ["docker", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     ) as child:
@@ -112,8 +116,13 @@ def _read_observation(deadline: int, *args: str) -> bytes:
                 streams.register(child.stderr, selectors.EVENT_READ)
                 while streams.get_map():
                     left = end - time.monotonic_ns()
-                    if left <= 0 or not (ready := streams.select(left / _NS)):
-                        raise TimeoutError
+                    if left <= 0:
+                        raise _ObservationRefused(_ClockOutcome.DEADLINE_STREAMS)
+                    ready = streams.select(left / _NS)
+                    if not ready:
+                        if time.monotonic_ns() < end:
+                            raise _ObservationRefused(_ClockOutcome.SELECT_EMPTY)
+                        raise _ObservationRefused(_ClockOutcome.DEADLINE_STREAMS)
                     for key, _ in ready:
                         part = os.read(key.fd, _CAPTURE_LIMIT + 1 - len(data))
                         if not part:
@@ -124,10 +133,19 @@ def _read_observation(deadline: int, *args: str) -> bytes:
                             raise _ObservationRefused(_ClockOutcome.OVERFLOW)
                         else:
                             data.extend(part)
-            if child.wait(timeout=max(0, end - time.monotonic_ns()) / _NS):
+            # Only the timed wait can establish a wait deadline. Other timeouts
+            # remain process/I/O failures, even if they occur during capture.
+            remaining = max(0, end - time.monotonic_ns()) / _NS
+            try:
+                status = child.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                if time.monotonic_ns() < end:
+                    raise
+                raise _ObservationRefused(_ClockOutcome.DEADLINE_WAIT) from None
+            if status:
                 raise _ObservationRefused(_ClockOutcome.EXIT)
             if time.monotonic_ns() > end:
-                raise TimeoutError
+                raise _ObservationRefused(_ClockOutcome.DEADLINE_FINAL)
             return bytes(data)
         finally:
             # Popen's context manager waits for this child even on timeout or overflow.
@@ -237,8 +255,6 @@ def _observed(name: str, owner: str, started: int) -> tuple[set[str], _ClockOutc
         lower, upper = _clock_window(deadline, started)
     except _ObservationRefused as refusal:
         outcome = refusal.outcome
-    except (TimeoutError, subprocess.TimeoutExpired):
-        outcome = _ClockOutcome.DEADLINE
     except (OSError, subprocess.SubprocessError):
         outcome = _ClockOutcome.PROCESS_IO
     except Exception:
@@ -968,7 +984,7 @@ def test_observation_unknown_preserves_primary(fault: str) -> None:
         "no-clock": "TIMESTAMP",
         "zone": "TIMESTAMP",
         "late": "WINDOW",
-        "timeout": "DEADLINE",
+        "timeout": "PROCESS_IO",
         "missing": "VERIFIED",
         "observer": "UNKNOWN",
     }[fault]
@@ -1015,9 +1031,10 @@ def test_observation_bounded_capture_and_reaping(fault: str) -> None:
         return child
 
     deadline = time.monotonic_ns() + (0 if fault == "expired" else _NS)
-    expected = TimeoutError if fault in ("expired", "stall") else ValueError
-    with patch.object(subprocess, "Popen", launch), pytest.raises(expected):
+    with patch.object(subprocess, "Popen", launch), pytest.raises(_ObservationRefused) as refused:
         _read_observation(deadline, "info")
+    expected = {"expired": "DEADLINE_PRELAUNCH", "stall": "DEADLINE_STREAMS"}
+    assert refused.value.outcome.name == expected.get(fault, fault.upper())
     assert len(children) == int(fault != "expired")
     assert all(p.returncode is not None for p in children)
 
@@ -1089,10 +1106,10 @@ def test_clock_outcome(case: str, outcome: str) -> None:
         ("stderr", "STDERR"),
         ("overflow", "OVERFLOW"),
         ("exit", "EXIT"),
-        ("silent-stall", "DEADLINE"),
-        ("valid-stall", "DEADLINE"),
+        ("silent-stall", "DEADLINE_STREAMS"),
+        ("valid-stall", "DEADLINE_STREAMS"),
         ("at-limit", "VERIFIED"),
-        ("late", "DEADLINE"),
+        ("late", "DEADLINE_FINAL"),
     ],
 )
 def test_clock_capture_outcome(case: str, outcome: str) -> None:
@@ -1164,6 +1181,103 @@ def test_clock_capture_outcome(case: str, outcome: str) -> None:
         f"{UNVERIFIED} role=PRACTICE reason=NO_MATCH",
         expected + " clock_outcome=" + outcome,
     ]
+
+
+@pytest.mark.parametrize(
+    ("case", "outcome"),
+    [
+        ("expired", "DEADLINE_PRELAUNCH"),
+        ("launch-limit", "DEADLINE_STREAMS"),
+        ("shared-limit", "DEADLINE_STREAMS"),
+        ("early-empty", "SELECT_EMPTY"),
+        ("empty-at-limit", "DEADLINE_STREAMS"),
+        ("late-bytes", "DEADLINE_STREAMS"),
+        ("wait-limit", "DEADLINE_WAIT"),
+        ("wait-early", "PROCESS_IO"),
+        ("launch-timeout", "PROCESS_IO"),
+        ("pipe-timeout", "PROCESS_IO"),
+        ("parse-timeout", "PROCESS_IO"),
+        ("foreign-timeout", "PROCESS_IO"),
+    ],
+)
+def test_clock_deadline_source(case: str, outcome: str) -> None:
+    marker = secrets.token_hex(16)
+    now = _NS
+    end = now + _NS // 4
+    capture = _read_observation
+    probes: list[str] = []
+
+    def read(deadline: int, *args: str) -> bytes:
+        nonlocal now
+        probes.append(args[0])
+        if args[0] == "image" and now < deadline:
+            return b"sha256:" + b"a" * 64 + b"\n"
+        if case == "expired":
+            now = deadline
+        return capture(deadline, *args)
+
+    def ready(timeout: float) -> list[tuple[selectors.SelectorKey, int]]:
+        nonlocal now
+        assert timeout == 0.25
+        if case == "early-empty":
+            return []
+        if case == "empty-at-limit":
+            now = end
+            return []
+        if case == "late-bytes":
+            now = end + 1
+        return [(selectors.SelectorKey(child.stdout, 1, selectors.EVENT_READ, None), 1)]
+
+    def wait(timeout: float) -> int:
+        nonlocal now
+        if case == "wait-limit":
+            now = end
+        if case in ("wait-limit", "wait-early"):
+            raise subprocess.TimeoutExpired(marker, timeout)
+        return 0
+
+    module = sys.modules[__name__]
+    failure = subprocess.TimeoutExpired("fixture", 5)
+    failure.add_note("cleanup")
+    with (
+        patch.object(module, "_read_observation", read),
+        patch.object(time, "monotonic_ns", lambda: now),
+        patch.object(subprocess, "Popen") as launch,
+        patch.object(selectors, "DefaultSelector") as selector,
+        patch.object(os, "read", return_value=b"2026-01-01T00:00:00Z\n") as pipe,
+        patch.object(module, "_engine_time", wraps=_engine_time) as parse,
+    ):
+        child = launch.return_value.__enter__.return_value
+        child.wait.side_effect = wait
+        streams = selector.return_value.__enter__.return_value
+        streams.get_map.side_effect = [True, case == "late-bytes"]
+        streams.select.side_effect = ready
+
+        def register(stream: object, events: int) -> None:
+            nonlocal now
+            if case == "launch-limit":
+                now = end
+            if case == "shared-limit":
+                now = 2 * _NS
+
+        streams.register.side_effect = register
+        if case == "launch-timeout":
+            launch.side_effect = TimeoutError(marker)
+        if case == "pipe-timeout":
+            pipe.side_effect = TimeoutError(marker)
+        if case == "parse-timeout":
+            parse.side_effect = TimeoutError(marker)
+        if case == "foreign-timeout":
+            parse.side_effect = subprocess.TimeoutExpired(marker, 3)
+        _note_observation(failure, marker, marker, now - 1)
+
+    assert probes == ["info", "image"]
+    assert launch.call_count == int(case != "expired")
+    expected = _UNKNOWN
+    if case not in ("expired", "shared-limit"):
+        expected = expected.replace("image=UNKNOWN", "image=RESOLVED")
+    assert failure.__notes__ == ["cleanup", expected + " clock_outcome=" + outcome]
+    assert marker not in str(failure.__notes__)
 
 
 def test_clock_outcome_privacy_boundary() -> None:

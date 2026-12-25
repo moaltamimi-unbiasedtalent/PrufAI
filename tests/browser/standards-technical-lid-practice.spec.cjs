@@ -60,6 +60,10 @@ async function accessibilitySnapshot(page) {
   });
 }
 
+function recordControl(description) {
+  test.info().annotations.push({ type: "prufai-control", description });
+}
+
 async function auditPracticeState(page, state) {
   await test.step(`E05B accessibility: ${state}`, async () => {
     const result = await accessibilitySnapshot(page);
@@ -76,9 +80,15 @@ async function auditPracticeState(page, state) {
       "Missing or ambiguous ARIA references",
     ).toBe(0);
     // Incomplete checks require human review; they are not reported as passes.
-    console.log(
-      `E05B_AUDIT ${state} PASS; manual-review-rules=${result.incomplete.map((item) => item.rule).join(",") || "none"}`,
-    );
+    const manual = !result.incomplete.length
+      ? "none"
+      : result.incomplete.every((item) => item.rule === "color-contrast")
+        ? "color-contrast"
+        : "review-required";
+    test.info().annotations.push({
+      type: "prufai-audit",
+      description: state + " " + manual,
+    });
   });
 }
 
@@ -1269,7 +1279,7 @@ test("LiD Standards, institution and candidate run the real Berlin practice jour
     );
     expect(browserMutations).toHaveLength(0);
     page.off("request", observeMutation);
-    console.log(
+    recordControl(
       "LID_EXPIRY_ORDER_CHECK = PASS (2 authenticated expiry rejections, both event orders, 0 browser mutations, saved revision preserved, reload read-only)",
     );
   });
@@ -3526,7 +3536,7 @@ test("Berlin held attempt lock keeps startup read-only until explicit recovery",
     ).toBeEnabled();
     expect(transitions).toEqual([]);
     expect(claims).toHaveLength(1);
-    console.log(
+    recordControl(
       "BARRIER_LOCK_STARTUP = PASS (authenticated runtime; held lock prevents claims and transitions; explicit same-generation recovery; empty unfenced outbox)",
     );
   } finally {
@@ -3878,7 +3888,7 @@ test("Berlin rejection recovery preserves newer and legacy fences and fails clos
       await page.evaluate(() => window.restoreRecoveryReads());
     await page.unroute(`**${root}/submit`);
     await page.unroute(`**${root}/runtime`);
-    console.log(`REJECTION_RECOVERY_BOUNDARY = PASS (${scenario})`);
+    recordControl(`REJECTION_RECOVERY_BOUNDARY = PASS (${scenario})`);
     await logout(page);
   }
 });
@@ -4092,7 +4102,7 @@ test("Berlin cross-partition writer authority blocks silent submission and retai
       .click();
     await page.getByRole("button", { name: "Endgültig abgeben" }).click();
     expect((await submitted).status()).toBe(200);
-    console.log(
+    recordControl(
       "WRITER_CROSS_PARTITION = PASS (separate authenticated sessions and IndexedDB; silent submit denied; explicit generations 1 -> 2 -> 3; original operation/revision retained)",
     );
   } finally {
@@ -4175,7 +4185,7 @@ test("Berlin writer fencing persists through API restart and recovers an in-flig
       page.getByRole("heading", { name: "Übung abgegeben" }),
     ).toBeFocused();
     expect(successes).toBe(1);
-    console.log(
+    recordControl(
       "WRITER_RESTART_AND_SUBMISSION = PASS (API restart retained owner; old in-flight generation denied; higher-generation recovery; one final submission)",
     );
   } finally {
@@ -4186,7 +4196,9 @@ test("Berlin writer fencing persists through API restart and recovers an in-flig
 });
 
 for (const legacyVersion of [3, 4]) {
-  test(`Berlin writer upgrade retains version-${legacyVersion} queued answers and legacy fences until explicit recovery`, async ({
+  test(`Berlin writer upgrade retains version-${legacyVersion} queued answers and legacy fences until explicit recovery`, {
+    annotation: { type: "prufai-storage-version", description: String(legacyVersion) },
+  }, async ({
     page,
   }) => {
     const { id, org } = await createPracticeAssignment(page),
@@ -4357,7 +4369,7 @@ for (const legacyVersion of [3, 4]) {
     expect((await reply.json()).revision).toBe(2);
     await practiceConfirmed(page);
     expect(await submissionFence(page, legacyAttempt)).toBe(true);
-    console.log(
+    recordControl(
       "WRITER_STORAGE_UPGRADE = PASS (v3/v4 -> v5; every pending field retained; legacy fence retained; old reader refused; explicit takeover replayed original operation)",
     );
   });
@@ -4617,10 +4629,10 @@ test("Berlin legacy fence stays unknown through takeovers and permits only an ex
     ).toContainText(
       "The practice result will appear after your institution reviews and releases it.",
     );
-    console.log(
+    recordControl(
       "LEGACY_FENCE_RETRY_A9 = PASS (cancel and verification failure send no submission; rejected retry retains unknown lineage; explicit generation-3 retry submits; idempotent repeat retains one audit event; reload is read-only; result withheld)",
     );
-    console.log(
+    recordControl(
       "LEGACY_FENCE_PROVENANCE = PASS (legacy true -> failed retry -> generation 2 -> generation 3; unknown lineage and edit barrier retained)",
     );
   } finally {

@@ -1736,6 +1736,72 @@ test("Berlin keyboard bypass reaches the German submission dialog without closin
   expect(mutations).toEqual([]);
 });
 
+test("Berlin late submission close respects keyboard movement after cancellation", async ({
+  page,
+}) => {
+  const { id } = await createPracticeAssignment(page);
+  await keyboardCandidateLogin(page);
+  const runtime = await startFromKeyboard(page, id);
+  const main = page.locator("main[lang=de]");
+  const overview = main.locator("details");
+  const submit = main.getByRole("button", {
+    name: "Übung abgeben",
+    exact: true,
+  });
+  const dialog = main
+    .locator("dialog")
+    .filter({ hasText: "Weiter bearbeiten" });
+  const cancel = dialog.getByRole("button", { name: "Weiter bearbeiten" });
+  let submissions = 0;
+  page.on("request", (request) => {
+    if (
+      request.method() === "POST" &&
+      new URL(request.url()).pathname.endsWith(`/${runtime.attempt_id}/submit`)
+    )
+      submissions += 1;
+  });
+  await expect(submit).toBeEnabled();
+  await tabTo(page, overview.locator("summary"));
+  await page.keyboard.press("Enter");
+  await tabTo(page, overview.getByRole("link"));
+  await page.keyboard.press("Enter");
+  await tabTo(page, submit);
+  await page.keyboard.press("Enter");
+  await expect(cancel).toBeFocused();
+  // Finish native cancellation before simulating a late close notification.
+  const closed = await dialog.evaluateHandle((element) => ({
+    done: new Promise((resolve) =>
+      element.addEventListener("close", () => resolve(), { once: true }),
+    ),
+  }));
+  await page.keyboard.press("Enter");
+  await closed.evaluate(({ done }) => done);
+  await expect(submit).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  const last = overview.getByRole("button", { name: "Frage 33 Offen" });
+  await expect(last).toBeFocused();
+  await dialog.dispatchEvent("close", { bubbles: false });
+  await expect(last).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(
+    overview.getByRole("button", { name: "Frage 32 Offen" }),
+  ).toBeFocused();
+
+  // With no remaining focus, the fallback must still restore the trigger.
+  await page.evaluate(() => document.activeElement.blur());
+  await expect(page.locator("body")).toBeFocused();
+  await dialog.dispatchEvent("close", { bubbles: false });
+  await expect(submit).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(cancel).toBeFocused();
+  await dialog.dispatchEvent("close", { bubbles: false });
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(submit).toBeFocused();
+  await expect(overview).toHaveJSProperty("open", true);
+  expect(submissions).toBe(0);
+});
+
 test("Berlin overview tracks the failed save binding after another tab navigates", async ({
   page,
   context,

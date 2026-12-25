@@ -2256,11 +2256,19 @@ export default function CandidateExamRuntimePage() {
           aria-labelledby={submitTitleId}
           aria-describedby={submitDescriptionId}
           onClose={(event) => {
+            const dialog = event.currentTarget;
+            const doc = dialog.ownerDocument;
+            const active = doc.activeElement;
+            // Native focus return can precede close. Respect intervening navigation.
             if (
-              !event.currentTarget.open &&
-              event.currentTarget.returnValue !== "question" &&
+              !dialog.open &&
+              dialog.returnValue !== "question" &&
               !submittingRef.current &&
-              runtimeRef.current?.status === "IN_PROGRESS"
+              runtimeRef.current?.status === "IN_PROGRESS" &&
+              (!active ||
+                active === doc.body ||
+                active === doc.documentElement ||
+                dialog.contains(active))
             )
               submitTriggerRef.current?.focus();
           }}

@@ -20,6 +20,7 @@ INTEGRATED_WEB_PID=""
 INTEGRATED_BROWSER_PID=""
 phase=preflight
 private_dir=""
+evidence_run=""
 cleanup() {
   local status=$? summary
   trap '' INT TERM
@@ -29,13 +30,13 @@ cleanup() {
       wait "$process_id" 2>/dev/null || true
     fi
   done
-  if ! summary=$(node tests/browser/browser-evidence.cjs "$phase" "$status" "$private_dir/reporter.log"); then
+  if ! summary=$(node tests/browser/browser-evidence.cjs "$phase" "$status" "$private_dir/reporter.log" "$evidence_run"); then
     summary="BROWSER_EVIDENCE = FAIL"
-    status=1
+    if [[ "$status" == 0 ]]; then status=1; fi
   fi
   if [[ -n "$private_dir" ]] && ! rm -rf -- "$private_dir"; then
     summary="BROWSER_CLEANUP = FAIL"
-    status=1
+    if [[ "$status" == 0 ]]; then status=1; fi
   fi
   printf '%s\n' "$summary" >&3
   if [[ "$status" != 0 && -n "$upload_dir" ]]; then
@@ -194,9 +195,11 @@ acknowledge_restart() {
 }
 
 phase=journeys
+evidence_run=$(node -p 'require("node:crypto").randomUUID()')
 # Raw Playwright/Node debug streams can run before enrollment can sanitize errors.
 env -u DEBUG -u DEBUG_FILE -u PWDEBUG -u NODE_DEBUG -u NODE_DEBUG_NATIVE \
   -u PRUFAI_REDIS_REGRESSION_ID -u PRUFAI_REDIS_PRACTICE_ID \
+  PRUFAI_BROWSER_EVIDENCE_RUN="$evidence_run" \
   node "$PRUFAI_BROWSER_TOOL_DIR/node_modules/@playwright/test/cli.js" test --config tests/browser/playwright.config.cjs >"$private_dir/reporter.log" 2>&1 &
 INTEGRATED_BROWSER_PID=$!
 while kill -0 "$INTEGRATED_BROWSER_PID" 2>/dev/null; do

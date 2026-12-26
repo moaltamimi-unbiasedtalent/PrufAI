@@ -265,6 +265,7 @@ function verifyContainment(root, checked, secrets, marker, unexpected) {
 function verify(root) {
   const cli = process.argv[2];
   if (!cli) throw new Error("playwright_cli_missing");
+  require("./check-journey-evidence.cjs")(cli, root);
   const secrets = Object.fromEntries(
     ["access", "refresh", "invitation", "reset", "password", "form", "response"]
       .map((key) => [key, randomUUID()]),

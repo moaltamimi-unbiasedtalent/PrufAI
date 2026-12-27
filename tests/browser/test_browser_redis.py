@@ -136,7 +136,18 @@ class _ClockOutcome(Enum):
     UNKNOWN = auto()
 
 
+class _ClockStreams(Enum):
+    BOTH = auto()
+    STDOUT = auto()
+    STDERR = auto()
+    NONE = auto()
+    UNKNOWN = auto()
+
+
 class _ObservationRefused(ValueError):
+    streams = _ClockStreams.UNKNOWN
+    exited: bool | None = None
+
     def __init__(self, outcome: _ClockOutcome) -> None:
         self.outcome = outcome
 
@@ -150,12 +161,14 @@ def _read_observation(deadline: int, *args: str) -> bytes:
     with subprocess.Popen(
         ["docker", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     ) as child:
+        stalled: _ObservationRefused | None = None
         try:
             assert child.stdout and child.stderr
             data = bytearray()
             with selectors.DefaultSelector() as streams:
                 streams.register(child.stdout, selectors.EVENT_READ)
                 streams.register(child.stderr, selectors.EVENT_READ)
+                registered = _ClockStreams.BOTH
                 while streams.get_map():
                     left = end - time.monotonic_ns()
                     if left <= 0:
@@ -169,12 +182,18 @@ def _read_observation(deadline: int, *args: str) -> bytes:
                         part = os.read(key.fd, _CAPTURE_LIMIT + 1 - len(data))
                         if not part:
                             streams.unregister(key.fd)
+                            registered = (
+                                _ClockStreams.STDERR
+                                if key.fileobj is child.stdout
+                                else _ClockStreams.STDOUT
+                            )
                         elif key.fileobj is child.stderr:
                             raise _ObservationRefused(_ClockOutcome.STDERR)
                         elif len(data) + len(part) > _CAPTURE_LIMIT:
                             raise _ObservationRefused(_ClockOutcome.OVERFLOW)
                         else:
                             data.extend(part)
+                registered = _ClockStreams.NONE  # Selector drained before wait.
             # Only the timed wait can establish a wait deadline. Other timeouts
             # remain process/I/O failures, even if they occur during capture.
             remaining = max(0, end - time.monotonic_ns()) / _NS
@@ -189,10 +208,19 @@ def _read_observation(deadline: int, *args: str) -> bytes:
             if time.monotonic_ns() > end:
                 raise _ObservationRefused(_ClockOutcome.DEADLINE_FINAL)
             return bytes(data)
+        except _ObservationRefused as refusal:
+            if refusal.outcome in (_ClockOutcome.DEADLINE_STREAMS, _ClockOutcome.DEADLINE_WAIT):
+                stalled = refusal
+            raise
         finally:
-            # Popen's context manager waits for this child even on timeout or overflow.
-            if child.poll() is None:
+            # Sample only the existing pre-termination poll. Exit says nothing about Engine state.
+            code = child.poll()
+            if code is None:
                 child.kill()
+            if stalled is not None:
+                stalled.streams = registered
+                if code is None or type(code) is int:
+                    stalled.exited = code is not None
 
 
 def _engine_time(raw: bytes) -> int:
@@ -288,15 +316,18 @@ def _clock_window(deadline: int, started: int) -> tuple[int, int]:
     return cutoff - elapsed, cutoff
 
 
-def _observed(name: str, owner: str, started: int) -> tuple[set[str], _ClockOutcome]:
+def _observed(
+    name: str, owner: str, started: int
+) -> tuple[set[str], _ClockOutcome, _ClockStreams, bool | None]:
+    pipes, exited = _ClockStreams.UNKNOWN, None
     if not started:
-        return set(), _ClockOutcome.NO_SAMPLE
+        return set(), _ClockOutcome.NO_SAMPLE, pipes, exited
     deadline = time.monotonic_ns() + _NS
     seen: set[str] = set()
     try:
         lower, upper = _clock_window(deadline, started)
     except _ObservationRefused as refusal:
-        outcome = refusal.outcome
+        outcome, pipes, exited = refusal.outcome, refusal.streams, refusal.exited
     except (OSError, subprocess.SubprocessError):
         outcome = _ClockOutcome.PROCESS_IO
     except Exception:
@@ -314,7 +345,7 @@ def _observed(name: str, owner: str, started: int) -> tuple[set[str], _ClockOutc
         )
         if re.fullmatch(rb"sha256:[0-9a-f]{64}\n", local):
             seen.add("image")
-    return seen, outcome
+    return seen, outcome, pipes, exited
 
 
 def _note_observation(
@@ -323,9 +354,10 @@ def _note_observation(
     # Render only fixed positive signals. Silence cannot rule out late creation.
     seen: set[str] = set()
     outcome = _ClockOutcome.UNKNOWN
-    with suppress(Exception):
-        seen, outcome = _observed(name, owner, started)
-    with suppress(Exception):
+    pipes, exited = _ClockStreams.UNKNOWN, None
+    with suppress(Exception, KeyboardInterrupt):
+        seen, outcome, pipes, exited = _observed(name, owner, started)
+    with suppress(Exception, KeyboardInterrupt):
         note = "Browser Redis observation"
         for key, yes in (
             ("clock", "READ"),
@@ -339,7 +371,38 @@ def _note_observation(
             note += f" {'exit' if key == 'die' else key}={yes if key in seen else 'UNKNOWN'}"
         # Only the enum name crosses the diagnostic boundary, never exception text.
         category = outcome.name if type(outcome) is _ClockOutcome else "UNKNOWN"
-        failure.add_note(f"{note} clock_outcome={category}")
+        note += f" clock_outcome={category}"
+        if category in ("DEADLINE_STREAMS", "DEADLINE_WAIT"):
+            registered = pipes.name if type(pipes) is _ClockStreams else "UNKNOWN"
+            observed = (
+                "OBSERVED" if exited is True else "NOT_OBSERVED" if exited is False else "UNKNOWN"
+            )
+            note += f" clock_streams={registered} clock_exit={observed}"
+        failure.add_note(note)
+
+
+def _note_create(failure: subprocess.TimeoutExpired, raw: subprocess.TimeoutExpired) -> None:
+    # Shape only. Partial bytes must never supply an identity to acquisition or cleanup.
+    output, error, budget = raw.output, raw.stderr, raw.timeout
+    stdout = stderr = timeout = "UNKNOWN"
+    if output is None or (type(output) is bytes and not output):
+        stdout = "NONE"
+    elif type(output) is bytes:
+        stdout = "ID_SHAPE" if re.fullmatch(rb"[0-9a-f]{64}\n?", output) else "OTHER"
+    if error is None or type(error) is bytes:
+        stderr = "PRESENT" if error else "NONE"
+    # CPython POSIX communicate can pass its remaining budget to wait.
+    # This describes the exception representation only, never the cause.
+    if type(budget) is int and budget == 5:
+        timeout = "ORIGINAL_BUDGET"
+    elif (
+        os.name == "posix"
+        and sys.implementation.name == "cpython"
+        and type(budget) is float
+        and 0 < budget < 5
+    ):
+        timeout = "REMAINING_BUDGET"
+    failure.add_note(f"Browser Redis CREATE stdout={stdout} stderr={stderr} timeout={timeout}")
 
 
 @contextmanager
@@ -408,8 +471,12 @@ def _owned_service(role: str, pending: ExitStack) -> Iterator[str]:
                     if time.monotonic() >= deadline:
                         raise
         except subprocess.TimeoutExpired as exc:
-            timeout = subprocess.TimeoutExpired(diagnostic + phase, exc.timeout)
+            timeout = subprocess.TimeoutExpired(
+                diagnostic + phase, 5 if phase == "CREATE" else exc.timeout
+            )
             if phase == "CREATE":
+                with suppress(Exception, KeyboardInterrupt):
+                    _note_create(timeout, exc)
                 pending.callback(_note_observation, timeout, name, owner, started)
             problem = timeout
         except subprocess.CalledProcessError as exc:
@@ -699,11 +766,12 @@ def test_acquisition_failure(fault: str, error: type[BaseException]) -> None:
     assert "private-marker" not in str(failure.value)
     if fault == "before":
         assert failure.value.__notes__ == [
+            _CREATE_NONE,
             "Browser Redis cleanup unverified role=PRACTICE reason=NO_MATCH",
             _UNKNOWN + " clock_outcome=TIMESTAMP",
         ]
     elif fault == "lost":
-        assert failure.value.__notes__ == [_UNKNOWN + " clock_outcome=TIMESTAMP"]
+        assert failure.value.__notes__ == [_CREATE_NONE, _UNKNOWN + " clock_outcome=TIMESTAMP"]
     else:
         assert not getattr(failure.value, "__notes__", [])
 
@@ -741,6 +809,7 @@ def test_uncertain_cleanup_preserves_primary_failure(fault: str) -> None:
         "cleanup-timeout": "REMOVE_FAILED",
     }[fault]
     assert failure.value.__notes__ == [
+        _CREATE_NONE,
         f"Browser Redis cleanup unverified role=PRACTICE reason={reason}",
         _UNKNOWN + " clock_outcome=TIMESTAMP",
     ]
@@ -853,6 +922,7 @@ def test_nested_cleanup_diagnostic(reason: str) -> None:
     assert failure.value.cmd == "Browser Redis fixture role=PRACTICE phase=CREATE"
     assert failure.value.timeout == 5
     assert failure.value.__notes__ == [
+        _CREATE_NONE,
         "Browser Redis cleanup unverified role=PRACTICE reason=NO_MATCH",
         f"Browser Redis cleanup unverified role=REGRESSION reason={reason}",
         _UNKNOWN + " clock_outcome=TIMESTAMP",
@@ -869,6 +939,7 @@ def test_reject_unknown_diagnostic_role() -> None:
     docker.assert_not_called()
 
 
+_CREATE_NONE = "Browser Redis CREATE stdout=NONE stderr=NONE timeout=ORIGINAL_BUDGET"
 _UNKNOWN = (
     "Browser Redis observation clock=UNKNOWN image=UNKNOWN create=UNKNOWN start=UNKNOWN "
     "exit=UNKNOWN destroy=UNKNOWN pull=UNKNOWN"
@@ -935,7 +1006,11 @@ def test_create_observation(role: str, case: str) -> None:
             expected = expected.replace("destroy=UNKNOWN", "destroy=SEEN")
     cleanup = [] if case == "visible" else [f"{UNVERIFIED} role={role.upper()} reason=NO_MATCH"]
     outcome = "PROCESS_IO" if case == "denied" else "VERIFIED"
-    assert getattr(exc, "__notes__", []) == [*cleanup, expected + " clock_outcome=" + outcome]
+    assert getattr(exc, "__notes__", []) == [
+        _CREATE_NONE,
+        *cleanup,
+        expected + " clock_outcome=" + outcome,
+    ]
     assert marker not in str(exc)
     before = ["create", "ps"]
     if case == "visible":
@@ -1202,8 +1277,12 @@ def test_clock_capture_outcome(case: str, outcome: str) -> None:
         ["info", "events", "events", "image"] if outcome == "VERIFIED" else ["info", "image"]
     )
     assert failure.value.__notes__ == [
+        _CREATE_NONE,
         f"{UNVERIFIED} role=PRACTICE reason=NO_MATCH",
-        expected + " clock_outcome=" + outcome,
+        expected
+        + " clock_outcome="
+        + outcome
+        + (" clock_streams=BOTH clock_exit=NOT_OBSERVED" if case.endswith("stall") else ""),
     ]
 
 
@@ -1272,6 +1351,7 @@ def test_clock_deadline_source(case: str, outcome: str) -> None:
         patch.object(module, "_engine_time", wraps=_engine_time) as parse,
     ):
         child = launch.return_value.__enter__.return_value
+        child.poll.return_value = None
         child.wait.side_effect = wait
         streams = selector.return_value.__enter__.return_value
         streams.get_map.side_effect = [True, case == "late-bytes"]
@@ -1300,7 +1380,12 @@ def test_clock_deadline_source(case: str, outcome: str) -> None:
     expected = _UNKNOWN
     if case not in ("expired", "shared-limit"):
         expected = expected.replace("image=UNKNOWN", "image=RESOLVED")
-    assert failure.__notes__ == ["cleanup", expected + " clock_outcome=" + outcome]
+    detail = ""
+    if outcome == "DEADLINE_STREAMS":
+        detail = " clock_streams=BOTH clock_exit=NOT_OBSERVED"
+    if outcome == "DEADLINE_WAIT":
+        detail = " clock_streams=NONE clock_exit=NOT_OBSERVED"
+    assert failure.__notes__ == ["cleanup", expected + " clock_outcome=" + outcome + detail]
     assert marker not in str(failure.__notes__)
 
 
@@ -1312,7 +1397,11 @@ def test_clock_outcome_privacy_boundary() -> None:
     class Untrusted:
         name = marker
 
-    with patch.object(sys.modules[__name__], "_observed", return_value=(set(), Untrusted())):
+    with patch.object(
+        sys.modules[__name__],
+        "_observed",
+        return_value=(set(), Untrusted(), Untrusted(), Untrusted()),
+    ):
         _note_observation(failure, marker, marker, time.monotonic_ns())
 
     def contains_private_data(note: str) -> bool:
@@ -1368,7 +1457,14 @@ def test_lost_response(role: str, phase: str) -> None:
     assert exc.cmd == f"Browser Redis fixture role={role.upper()} phase={phase}"
     assert exc.timeout == 5 and exc.output is None and exc.stderr is None
     assert exc.__context__ is exc.__cause__ is None
-    notes = [_UNKNOWN + " clock_outcome=TIMESTAMP"] if phase == "CREATE" else []
+    notes = (
+        [
+            "Browser Redis CREATE stdout=OTHER stderr=PRESENT timeout=ORIGINAL_BUDGET",
+            _UNKNOWN + " clock_outcome=TIMESTAMP",
+        ]
+        if phase == "CREATE"
+        else []
+    )
     assert getattr(exc, "__notes__", []) == notes
     calls = [c.args for c in docker.call_args_list]
     assert [c[0] for c in calls] == ["create", "ps", "container", "start"][: pos + 1] + [
@@ -1520,6 +1616,7 @@ def test_late_creation_cannot_be_confirmed() -> None:
             pytest.fail("unverified service yielded")
     assert [call.args[0] for call in docker.call_args_list] == ["create", "ps"]
     assert failure.value.__notes__ == [
+        _CREATE_NONE,
         f"{UNVERIFIED} role=PRACTICE reason=NO_MATCH",
         _UNKNOWN + " clock_outcome=TIMESTAMP",
     ]
@@ -1607,6 +1704,7 @@ def test_cleanup_interruption(primary: str, step: str) -> None:
         assert str(exc) == note
     notes = [note] if primary != "none" else []
     if primary == "acquisition":
+        notes.insert(0, _CREATE_NONE)
         notes.append(_UNKNOWN + " clock_outcome=TIMESTAMP")
     assert getattr(exc, "__notes__", []) == notes
     assert exc.__context__ is None and exc.__cause__ is None
@@ -1795,3 +1893,159 @@ def test_running_readiness_waits_only_for_startup() -> None:
                     assert ready == cid.decode()
             assert clock.monotonic.call_count == 3
             assert docker.call_count == len(replies)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("absent", "NONE stderr=NONE timeout=ORIGINAL_BUDGET"),
+        ("empty", "NONE stderr=NONE timeout=ORIGINAL_BUDGET"),
+        ("id", "ID_SHAPE stderr=NONE timeout=ORIGINAL_BUDGET"),
+        ("line", "ID_SHAPE stderr=PRESENT timeout=ORIGINAL_BUDGET"),
+        ("extra", "OTHER stderr=NONE timeout=ORIGINAL_BUDGET"),
+        ("secret", "OTHER stderr=PRESENT timeout=ORIGINAL_BUDGET"),
+        ("invalid", "UNKNOWN stderr=UNKNOWN timeout=UNKNOWN"),
+        ("remaining", "NONE stderr=NONE timeout=REMAINING_BUDGET"),
+        ("ambiguous", "NONE stderr=NONE timeout=UNKNOWN"),
+    ],
+)
+@pytest.mark.usefixtures("offline_observer")
+def test_create_facts(case: str, expected: str) -> None:
+    marker = secrets.token_hex(16)
+    cid = secrets.token_hex(32)
+    raw = subprocess.TimeoutExpired(marker, 5)
+    if case == "empty":
+        raw.output = raw.stderr = b""
+    elif case in ("id", "line", "extra"):
+        raw.output = cid.encode() + {"id": b"", "line": b"\n", "extra": b"\n\n"}[case]
+        if case == "line":
+            raw.stderr = marker.encode()
+    elif case == "secret":
+        raw.output = raw.stderr = marker.encode()
+    elif case == "invalid":
+        vars(raw).update(output=marker, stderr=marker, timeout=marker)
+    elif case == "remaining":
+        raw.timeout = 4.75
+        if os.name != "posix" or sys.implementation.name != "cpython":
+            expected = expected.replace("REMAINING_BUDGET", "UNKNOWN")
+    elif case == "ambiguous":
+        raw.timeout = 5.0
+
+    with (
+        patch.object(fixtures, "docker", side_effect=[raw, b""]) as docker,
+        pytest.raises(subprocess.TimeoutExpired) as failure,
+    ):
+        with service("regression"):
+            pytest.fail("partial response authorized launch")
+    exc = failure.value
+    assert [call.args[0] for call in docker.call_args_list] == ["create", "ps"]
+    assert exc.cmd == "Browser Redis fixture role=REGRESSION phase=CREATE"
+    assert exc.output is exc.stderr is None
+    assert exc.__context__ is exc.__cause__ is None
+
+    def sensitive(message: str) -> bool:
+        return any(value in message for value in (marker, cid, OWNER))
+
+    # Private positive detector control. Only booleans reach assertions.
+    detected = sensitive(repr(vars(raw)))
+    exposed = sensitive(repr(vars(exc)) + str(exc) + repr(exc))
+    assert detected and not exposed
+    assert exc.timeout == 5
+    assert exc.__notes__ == [
+        "Browser Redis CREATE stdout=" + expected,
+        f"{UNVERIFIED} role=REGRESSION reason=NO_MATCH",
+        _UNKNOWN + " clock_outcome=TIMESTAMP",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("pending", "status", "exit_seen"),
+    [
+        ("BOTH", None, "NOT_OBSERVED"),
+        ("STDOUT", 0, "OBSERVED"),
+        ("STDERR", 0, "OBSERVED"),
+        ("NONE", None, "NOT_OBSERVED"),
+        ("BOTH", "invalid", "UNKNOWN"),
+    ],
+)
+def test_clock_snapshot(pending: str, status: int | str | None, exit_seen: str) -> None:
+    now = _NS
+    capture = _read_observation
+    marker = secrets.token_hex(16)
+
+    def read(deadline: int, *args: str) -> bytes:
+        if args[0] == "image":
+            return b""
+        assert deadline == 2 * _NS
+        return capture(deadline, *args)
+
+    def ready(timeout: float) -> list[tuple[selectors.SelectorKey, int]]:
+        nonlocal now
+        assert timeout == 0.25
+        now += _NS // 4
+        return [
+            (selectors.SelectorKey(stream, fd, selectors.EVENT_READ, None), 1)
+            for fd, stream, label in ((1, child.stdout, "STDOUT"), (2, child.stderr, "STDERR"))
+            if pending not in ("BOTH", label)
+        ]
+
+    with (
+        patch.object(sys.modules[__name__], "_read_observation", read),
+        patch.object(time, "monotonic_ns", lambda: now),
+        patch.object(subprocess, "Popen") as launch,
+        patch.object(selectors, "DefaultSelector") as selector,
+        patch.object(os, "read", return_value=b""),
+        patch.object(fixtures, "docker", side_effect=[subprocess.TimeoutExpired(marker, 5), b""]),
+        pytest.raises(subprocess.TimeoutExpired) as failure,
+    ):
+        child = launch.return_value.__enter__.return_value
+        child.poll.return_value = status
+        child.wait.side_effect = subprocess.TimeoutExpired(marker, 0)
+        streams = selector.return_value.__enter__.return_value
+        streams.get_map.side_effect = [True, pending != "NONE"]
+        streams.select.side_effect = ready
+        with service("regression"):
+            pytest.fail("unverified service yielded")
+    child.poll.assert_called_once_with()
+    assert child.kill.call_count == int(status is None)
+    outcome = "DEADLINE_WAIT" if pending == "NONE" else "DEADLINE_STREAMS"
+    assert failure.value.__notes__ == [
+        "Browser Redis CREATE stdout=NONE stderr=NONE timeout=ORIGINAL_BUDGET",
+        f"{UNVERIFIED} role=REGRESSION reason=NO_MATCH",
+        f"{_UNKNOWN} clock_outcome={outcome} clock_streams={pending} clock_exit={exit_seen}",
+    ]
+
+
+@pytest.mark.usefixtures("offline_observer")
+@pytest.mark.parametrize("observer", ["_note_create", "_observed"])
+@pytest.mark.parametrize("fault", [RuntimeError, KeyboardInterrupt])
+def test_create_diagnostic_failure(observer: str, fault: type[BaseException]) -> None:
+    marker = secrets.token_hex(16)
+    with (
+        patch.object(sys.modules[__name__], observer, side_effect=fault()),
+        patch.object(
+            fixtures,
+            "docker",
+            side_effect=[subprocess.TimeoutExpired(marker, 5), KeyboardInterrupt()],
+        ) as docker,
+        pytest.raises(subprocess.TimeoutExpired) as failure,
+    ):
+        with service("practice"):
+            pytest.fail("unverified service yielded")
+    exc = failure.value
+    assert exc.cmd == "Browser Redis fixture role=PRACTICE phase=CREATE"
+    assert [call.args[0] for call in docker.call_args_list] == ["create", "ps"]
+    assert f"{UNVERIFIED} role=PRACTICE reason=INTERRUPTED" in exc.__notes__
+    assert exc.__context__ is exc.__cause__ is None
+    assert marker not in repr(vars(exc))
+
+
+def test_clock_snapshot_rejects_untrusted_fields() -> None:
+    marker = secrets.token_hex(16)
+    failure = subprocess.TimeoutExpired("fixture", 5)
+    result = (set[str](), _ClockOutcome.DEADLINE_STREAMS, marker, marker)
+    with patch.object(sys.modules[__name__], "_observed", return_value=result):
+        _note_observation(failure, marker, marker, 1)
+    assert failure.__notes__ == [
+        _UNKNOWN + " clock_outcome=DEADLINE_STREAMS clock_streams=UNKNOWN clock_exit=UNKNOWN"
+    ]

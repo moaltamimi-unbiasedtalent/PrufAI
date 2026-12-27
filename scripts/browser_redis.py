@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from typing import Any
 
 from redis import Redis
 from redis.backoff import NoBackoff
@@ -31,28 +32,63 @@ class Fixture:
     empty: bool
 
 
-def inspect_fixture(owner: str, role: str, container: str) -> Fixture:
+class FixtureNotReady(ValueError):
+    """The owned container or its Redis server is still starting."""
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    # Validate every object before a repeated field can hide conflicting ownership.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError
+    return fields
+
+
+def inspect_container(container: str) -> dict[str, Any]:
     if not re.fullmatch("[a-f0-9]{64}", container):
         raise ValueError
-    (info,) = json.loads(docker("container", "inspect", container))
+    payload = docker("container", "inspect", container)
+    try:
+        records = json.loads(payload, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        # Discard decoder exceptions and their input before raising a fixed error.
+        pass
+    else:
+        if isinstance(records, list) and len(records) == 1 and isinstance(records[0], dict):
+            return records[0]
+    raise ValueError
+
+
+def inspect_fixture(owner: str, role: str, container: str) -> Fixture:
+    info = inspect_container(container)
     config = info["Config"]
-    (binding,) = info["NetworkSettings"]["Ports"]["6379/tcp"]
-    port = int(binding["HostPort"])
     if not (
         info["Id"] == container
-        and info["State"]["Running"]
         and config["Image"] == IMAGE
         and config["Labels"][LABEL] == f"{owner}-{role}"
-        and binding["HostIp"] == "127.0.0.1"
-        and 1024 <= port <= 65535
     ):
+        raise ValueError
+    if info["State"]["Running"] is False:
+        raise FixtureNotReady
+    if info["State"]["Running"] is not True:
+        raise ValueError
+    bindings = info["NetworkSettings"]["Ports"]["6379/tcp"]
+    if bindings == []:
+        raise FixtureNotReady
+    (binding,) = bindings
+    if binding["HostIp"] != "127.0.0.1":
+        raise ValueError
+    if binding["HostPort"] == "":
+        raise FixtureNotReady
+    port = int(binding["HostPort"])
+    if not 1024 <= port <= 65535:
         raise ValueError
 
     # A published port alone does not establish which process answered.
     server = docker("exec", container, "redis-cli", "--raw", "INFO", "server")
     match = re.search(rb"^run_id:([0-9a-f]{40})\r?$", server, re.MULTILINE)
     if not match:
-        raise ValueError
+        raise FixtureNotReady
     generation = match[1].decode("ascii")
     with Redis(
         host="127.0.0.1",

@@ -113,6 +113,21 @@ describe("authenticated result-release interface", () => {
     ]);
   });
 
+  it("lets a hidden results page cancel its uncached candidate list request", async () => {
+    const controller = new AbortController();
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(json([]));
+    vi.stubGlobal("fetch", fetch);
+
+    await releaseApi.candidateList(controller.signal);
+    const [path, init] = fetch.mock.calls[0];
+    expect(path).toBe("/api/v1/candidate/releases");
+    expect(init?.signal).toBe(controller.signal);
+    expect(init?.cache).toBe("no-store");
+    expect(new Headers(init?.headers).get("X-PrufAI-Organisation-ID")).toBe(
+      "org-a",
+    );
+  });
+
   it("reads candidate detail and statement only through the owner-scoped authenticated endpoints", async () => {
     const fetch = vi
       .fn<typeof globalThis.fetch>()

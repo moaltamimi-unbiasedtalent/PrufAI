@@ -172,7 +172,8 @@ export const releaseApi = {
         body: JSON.stringify({ reason, operation_id: operationId }),
       },
     ),
-  candidateList: () => request<ResultRelease[]>("/api/v1/candidate/releases"),
+  candidateList: (signal?: AbortSignal) =>
+    request<ResultRelease[]>("/api/v1/candidate/releases", { signal }),
   candidateDetail: (releaseId: string) =>
     request<ReleaseDetail>(`/api/v1/candidate/releases/${releaseId}`),
   candidateStatement: (releaseId: string) =>

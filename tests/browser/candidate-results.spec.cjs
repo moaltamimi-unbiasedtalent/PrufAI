@@ -174,28 +174,49 @@ test("reordered results retain the exact appeal action and respect subsequent us
   }
 });
 
-for (const change of [
-  "REVOKED",
-  "SUPERSEDED",
-  "BLOCKED",
-  "deleted",
-  "new version",
-  "new release",
-  "other candidate",
-]) {
-  test("focus falls back to the heading when the current release changes: " + change, async ({ page }) => {
-    const respond = await openResults(page, { rows });
-    const target = page.getByRole("article").nth(3).getByRole("link");
-    await target.focus();
-    const updated = rows.slice();
-    if (change === "deleted") updated.splice(3, 1);
-    else if (change === "new version") updated[3] = { ...rows[3], result_version_id: "replacement" };
-    else if (change === "new release") updated[3] = { ...rows[3], id: "replacement" };
-    else if (change === "other candidate") updated[3] = { ...rows[3], candidate_user_id: "other" };
-    else updated[3] = { ...rows[3], effective_status: change };
-    respond(() => ({ json: updated }));
-    await restore(page);
-    await expect(page.getByRole("article")).toHaveCount(updated.length);
-    await expect(page.getByRole("heading", { name: "Released results" })).toBeFocused();
-  });
+async function expectHeadingFallback(page, change) {
+  const respond = await openResults(page, { rows });
+  const target = page.getByRole("article").nth(3).getByRole("link");
+  await target.focus();
+  const updated = rows.slice();
+  if (change === "deleted") updated.splice(3, 1);
+  else if (change === "new version") updated[3] = { ...rows[3], result_version_id: "replacement" };
+  else if (change === "new release") updated[3] = { ...rows[3], id: "replacement" };
+  else if (change === "other candidate") updated[3] = { ...rows[3], candidate_user_id: "other" };
+  else updated[3] = { ...rows[3], effective_status: change };
+  respond(() => ({ json: updated }));
+  await restore(page);
+  await expect(page.getByRole("article")).toHaveCount(updated.length);
+  await expect(page.getByRole("heading", { name: "Released results" })).toBeFocused();
 }
+
+// The journey reporter identifies each test by its source line.
+test("focus falls back to the heading when the current release changes: REVOKED", async ({ page }) => {
+  await expectHeadingFallback(page, "REVOKED");
+});
+
+test("focus falls back to the heading when the current release changes: SUPERSEDED", async ({ page }) => {
+  await expectHeadingFallback(page, "SUPERSEDED");
+});
+
+test("focus falls back to the heading when the current release changes: BLOCKED", async ({ page }) => {
+  await expectHeadingFallback(page, "BLOCKED");
+});
+
+test("focus falls back to the heading when the current release changes: deleted", async ({ page }) => {
+  await expectHeadingFallback(page, "deleted");
+});
+
+test("focus falls back to the heading when the current release changes: new version", async ({ page }) => {
+  await expectHeadingFallback(page, "new version");
+});
+
+test("focus falls back to the heading when the current release changes: new release", async ({ page }) => {
+  await expectHeadingFallback(page, "new release");
+});
+
+test("focus falls back to the heading when the current release changes: other candidate", async ({
+  page,
+}) => {
+  await expectHeadingFallback(page, "other candidate");
+});

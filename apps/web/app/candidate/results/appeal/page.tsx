@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import React, { FormEvent, useEffect, useRef, useState } from "react";
+import { useAuth } from "../../../../lib/auth";
 import {
   releaseApi,
   type ResultRelease,
@@ -10,6 +11,7 @@ import { appealApi } from "../../../institution/appeals/appeal-api";
 import css from "../../../institution/assessment.module.css";
 
 export default function CandidateAppealPage() {
+  const { user } = useAuth();
   const [releases, setReleases] = useState<ResultRelease[] | null>(null);
   const [resultVersionId, setResultVersionId] = useState("");
   const [category, setCategory] = useState("");
@@ -24,7 +26,7 @@ export default function CandidateAppealPage() {
     setReleases(null);
     setError(null);
     void releaseApi
-      .candidateList()
+      .candidateList(user?.id)
       .then((items) => {
         if (cancelled) return;
         const eligible = items.filter(
@@ -43,18 +45,15 @@ export default function CandidateAppealPage() {
               : "",
         );
       })
-      .catch((cause: unknown) => {
-        if (!cancelled)
-          setError(
-            cause instanceof Error
-              ? cause.message
-              : "Released results could not be loaded.",
-          );
+      .catch(() => {
+        if (cancelled) return;
+        setResultVersionId("");
+        setError("Released results could not be loaded.");
       });
     return () => {
       cancelled = true;
     };
-  }, [reload]);
+  }, [reload, user?.id]);
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (

@@ -172,7 +172,21 @@ export const releaseApi = {
         body: JSON.stringify({ reason, operation_id: operationId }),
       },
     ),
-  candidateList: () => request<ResultRelease[]>("/api/v1/candidate/releases"),
+  async candidateList(candidateId: string | undefined) {
+    const unavailable = "Released results could not be loaded.";
+    if (!candidateId) throw new Error(unavailable);
+    const rows = await request<ResultRelease[]>("/api/v1/candidate/releases");
+    // Validate the entire history before either page filters or selects a version.
+    if (
+      rows.some(
+        (row) =>
+          row.candidate_user_id !== undefined &&
+          row.candidate_user_id !== candidateId,
+      )
+    )
+      throw new Error(unavailable);
+    return rows;
+  },
   candidateDetail: (releaseId: string) =>
     request<ReleaseDetail>(`/api/v1/candidate/releases/${releaseId}`),
   candidateStatement: (releaseId: string) =>

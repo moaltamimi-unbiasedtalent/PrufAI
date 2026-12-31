@@ -11,7 +11,8 @@ import {
 } from "../../institution/releases/release-api";
 
 export default function CandidateResultsPage() {
-  const restricted = pilotActive(useAuth().user);
+  const { user } = useAuth();
+  const restricted = pilotActive(user);
   const [results, setResults] = useState<ResultRelease[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -23,7 +24,7 @@ export default function CandidateResultsPage() {
     setError(null);
     setResults([]);
     releaseApi
-      .candidateList()
+      .candidateList(user?.id)
       .then((items) => {
         if (!cancelled) setResults(items);
       })
@@ -36,7 +37,7 @@ export default function CandidateResultsPage() {
     return () => {
       cancelled = true;
     };
-  }, [reload]);
+  }, [reload, user?.id]);
 
   return (
     <main style={{ maxWidth: 960, margin: "0 auto", padding: "3rem 1.5rem" }}>

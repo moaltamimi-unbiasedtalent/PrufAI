@@ -1,12 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import React, { useEffect, useState } from "react";
-import {
-  candidateApi,
-  type CandidateAssignment,
-  CandidateApiError,
-} from "./api";
+import React, { useEffect, useRef, useState } from "react";
+import { candidateApi, type CandidateAssignment } from "./api";
 
 function availabilityLabel(
   assignment: CandidateAssignment,
@@ -64,23 +60,40 @@ function actionFor(
 }
 
 export default function CandidatePage() {
-  const [assignments, setAssignments] = useState<CandidateAssignment[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [list, setList] = useState<"loading" | "error" | CandidateAssignment[]>(
+    "loading",
+  );
+  const heading = useRef<HTMLHeadingElement>(null);
+  const retry = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    candidateApi
-      .assignments()
-      .then(setAssignments)
-      .catch((cause: unknown) => {
-        setError(
-          cause instanceof CandidateApiError
-            ? "Assignments are unavailable right now."
-            : "Unable to load assignments.",
-        );
+    if (list !== "loading") return;
+
+    // AppShell remounts this page on account or organisation changes.
+    // Ignore late completions even if the response was already being parsed.
+    const controller = new AbortController();
+    const { signal } = controller;
+    void candidateApi
+      .assignments(signal)
+      .then((rows) => {
+        if (!signal.aborted) setList(Array.isArray(rows) ? rows : "error");
       })
-      .finally(() => setLoading(false));
-  }, []);
+      .catch(() => {
+        if (!signal.aborted) setList("error");
+      });
+    return () => controller.abort();
+  }, [list]);
+
+  useEffect(() => {
+    if (
+      list === "error" &&
+      document.visibilityState === "visible" &&
+      document.activeElement === heading.current
+    )
+      retry.current?.focus();
+  }, [list]);
+
+  const assignments = Array.isArray(list) ? list : [];
 
   return (
     <main style={{ maxWidth: 960, margin: "0 auto", padding: "3rem 1.5rem" }}>
@@ -98,11 +111,36 @@ export default function CandidatePage() {
         aria-labelledby="assignment-heading"
         style={{ marginTop: "2rem" }}
       >
-        <h2 id="assignment-heading">Assignments</h2>
-        {loading && <p role="status">Loading assignments…</p>}
-        {error && <p role="alert">{error}</p>}
-        {!loading && !error && assignments.length === 0 && (
-          <p>No assignments are currently available.</p>
+        <h2 id="assignment-heading" ref={heading} tabIndex={-1}>
+          Assignments
+        </h2>
+        {list === "error" ? (
+          <>
+            <p role="alert">
+              Assignments are unavailable right now. Check your connection and
+              try again.
+            </p>
+            <button
+              type="button"
+              ref={retry}
+              onClick={() => {
+                heading.current?.focus();
+                setList("loading");
+              }}
+            >
+              Retry loading assignments
+            </button>
+          </>
+        ) : (
+          <p role="status">
+            {list === "loading"
+              ? "Loading assignments…"
+              : list.length === 0
+                ? "No assignments are currently available."
+                : list.length === 1
+                  ? "1 assignment loaded."
+                  : `${list.length} assignments loaded.`}
+          </p>
         )}
         <ul aria-label="Candidate exam assignments">
           {assignments.map((assignment) => {

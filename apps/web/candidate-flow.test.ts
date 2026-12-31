@@ -44,6 +44,26 @@ const runtime = (status: string): RuntimeState => ({
 describe("candidate API flow boundary", () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  it("forwards cancellation on a read-only, uncached assignment request", async () => {
+    const controller = new AbortController();
+    const read = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      Response.json([]),
+    );
+    vi.stubGlobal("fetch", read);
+
+    await expect(candidateApi.assignments(controller.signal)).resolves.toEqual(
+      [],
+    );
+    expect(read).toHaveBeenCalledOnce();
+    const [url, init] = read.mock.calls[0];
+    expect(url).toBe("/api/v1/candidate/exam-assignments");
+    expect(init?.signal).toBe(controller.signal);
+    expect(init?.method ?? "GET").toBe("GET");
+    expect(init?.body).toBeUndefined();
+    expect(init?.cache).toBe("no-store");
+    expect(init?.credentials).toBe("same-origin");
+  });
+
   it("follows assignment → pre-start → start → save → navigate → submit", async () => {
     const calls: Array<{ url: string; method: string; body?: string }> = [];
     const responses = [

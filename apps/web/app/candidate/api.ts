@@ -244,7 +244,8 @@ async function uploadAudio(
 }
 
 export const candidateApi = {
-  assignments: () => request<CandidateAssignment[]>("/exam-assignments"),
+  assignments: (signal?: AbortSignal) =>
+    request<CandidateAssignment[]>("/exam-assignments", { signal }),
   attempt: (attemptId: string) =>
     request<CandidateAttempt>(`/exam-attempts/${attemptId}`),
   createAttempt: (assignmentId: string, bundesland?: string) =>

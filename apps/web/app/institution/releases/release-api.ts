@@ -100,6 +100,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+// These opaque IDs are also used as individual URL path segments.
+function routeId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value);
+}
+
+const candidateStatuses = new Set([
+  "RELEASED",
+  "REVOKED",
+  "SUPERSEDED",
+  "BLOCKED",
+]);
+
 export const releaseApi = {
   list: (organisationId: string) =>
     request<ResultRelease[]>(
@@ -174,19 +186,35 @@ export const releaseApi = {
     ),
   async candidateList(candidateId: string | undefined, signal?: AbortSignal) {
     const unavailable = "Released results could not be loaded.";
-    if (!candidateId) throw new Error(unavailable);
+    if (typeof candidateId !== "string" || !candidateId.trim())
+      throw new Error(unavailable);
+
     const rows = await request<ResultRelease[]>("/api/v1/candidate/releases", {
       signal,
     });
-    // Validate the entire history before either page filters or selects a version.
-    if (
-      rows.some(
-        (row) =>
-          row.candidate_user_id !== undefined &&
-          row.candidate_user_id !== candidateId,
+    if (!Array.isArray(rows)) throw new Error(unavailable);
+    // Institution summaries may omit the owner. The candidate endpoint always
+    // supplies it, including on historical rows. Validate before filtering.
+    const releases = new Set<string>();
+    const versions = new Set<string>();
+    for (const row of rows) {
+      if (
+        row?.candidate_user_id !== candidateId ||
+        !routeId(row.id) ||
+        !routeId(row.result_version_id) ||
+        releases.has(row.id) ||
+        versions.has(row.result_version_id) ||
+        typeof row.classification !== "string" ||
+        typeof row.released_at !== "string" ||
+        !candidateStatuses.has(row.status) ||
+        (row.effective_status !== undefined &&
+          !candidateStatuses.has(row.effective_status)) ||
+        (row.effective_status === "RELEASED" && row.status !== "RELEASED")
       )
-    )
-      throw new Error(unavailable);
+        throw new Error(unavailable);
+      releases.add(row.id);
+      versions.add(row.result_version_id);
+    }
     return rows;
   },
   candidateDetail: (releaseId: string) =>
@@ -196,6 +224,52 @@ export const releaseApi = {
       `/api/v1/candidate/releases/${releaseId}/statement`,
     ),
 };
+
+export type CandidateHistory =
+  | ResultRelease[]
+  | "loading"
+  | "offline"
+  | "error";
+
+// Both candidate pages must invalidate their DOM in the boundary event itself.
+// Only the latest visible read may repopulate it.
+export function watchCandidateHistory(
+  candidateId: string | undefined,
+  update: (next: CandidateHistory, boundary?: Event) => void,
+) {
+  let pending: AbortController | undefined;
+  let away = false;
+
+  function refresh(event?: Event) {
+    if (event?.type === "pagehide") away = true;
+    if (event?.type === "pageshow") away = false;
+    pending?.abort();
+    const online = navigator.onLine && event?.type !== "offline";
+    update(online ? "loading" : "offline", event);
+    if (away || !online || document.visibilityState !== "visible") return;
+
+    pending = new AbortController();
+    const { signal } = pending;
+    void releaseApi.candidateList(candidateId, signal).then(
+      (rows) => {
+        if (!signal.aborted) update(rows);
+      },
+      () => {
+        if (!signal.aborted) update("error");
+      },
+    );
+  }
+
+  const events = ["pagehide", "pageshow", "offline", "online"];
+  for (const event of events) window.addEventListener(event, refresh);
+  document.addEventListener("visibilitychange", refresh);
+  refresh();
+  return () => {
+    pending?.abort();
+    for (const event of events) window.removeEventListener(event, refresh);
+    document.removeEventListener("visibilitychange", refresh);
+  };
+}
 
 export function exactReleasedScore(
   release: ReleaseDetail,

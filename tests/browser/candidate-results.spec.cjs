@@ -1,10 +1,10 @@
 const { test, expect } = require("@playwright/test");
 
-// Exercise the real results page without a live account, release or scoring service.
 test.use({ trace: "off", screenshot: "off", video: "off" });
 
 const released = {
   id: "practice",
+  candidate_user_id: "candidate",
   result_version_id: "version",
   classification: "PRACTICE",
   status: "RELEASED",
@@ -117,9 +117,9 @@ const rows = Array.from({ length: 6 }, (_, index) => ({
   ...released,
   id: "practice-" + index,
   result_version_id: "version-" + index,
-  candidate_user_id: "candidate",
 }));
 
+// Simulate the cached navigation boundary before the fresh read.
 async function restore(page) {
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
   await expect(page.getByRole("article")).toHaveCount(0);
@@ -174,6 +174,7 @@ test("reordered results retain the exact appeal action and respect subsequent us
   }
 });
 
+// These changes retain a valid owner. A foreign owner requires a clean retry below.
 async function expectHeadingFallback(page, change) {
   const respond = await openResults(page, { rows });
   const target = page.getByRole("article").nth(3).getByRole("link");
@@ -182,7 +183,6 @@ async function expectHeadingFallback(page, change) {
   if (change === "deleted") updated.splice(3, 1);
   else if (change === "new version") updated[3] = { ...rows[3], result_version_id: "replacement" };
   else if (change === "new release") updated[3] = { ...rows[3], id: "replacement" };
-  else if (change === "other candidate") updated[3] = { ...rows[3], candidate_user_id: "other" };
   else updated[3] = { ...rows[3], effective_status: change };
   respond(() => ({ json: updated }));
   await restore(page);
@@ -218,5 +218,24 @@ test("focus falls back to the heading when the current release changes: new rele
 test("focus falls back to the heading when the current release changes: other candidate", async ({
   page,
 }) => {
-  await expectHeadingFallback(page, "other candidate");
+  const respond = await openResults(page, { rows, pilot: false });
+  await page
+    .getByRole("article")
+    .nth(3)
+    .getByRole("link", { name: /Statement/ })
+    .focus();
+  const mixed = rows.slice();
+  mixed[3] = { ...rows[3], candidate_user_id: "other" };
+  respond(() => ({ json: mixed }));
+  await restore(page);
+
+  const alert = page.getByRole("main").getByRole("alert");
+  await expect(alert.getByText("Released results are unavailable right now.", { exact: true })).toBeVisible();
+  await expect(page.locator("article, a[href*='/results/releases/'], a[href*='/appeal?']")).toHaveCount(0);
+  await expect(alert.getByRole("button", { name: "Retry released results" })).toBeFocused();
+  respond(() => ({ json: rows }));
+  await page.keyboard.press("Enter");
+  await expect(alert).toHaveCount(0);
+  await expect(page.getByRole("article")).toHaveCount(rows.length);
+  await expect(page.getByRole("heading", { name: "Released results" })).toBeFocused();
 });

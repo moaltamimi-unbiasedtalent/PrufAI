@@ -118,7 +118,7 @@ describe("authenticated result-release interface", () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(json([]));
     vi.stubGlobal("fetch", fetch);
 
-    await releaseApi.candidateList(controller.signal);
+    await releaseApi.candidateList("current", controller.signal);
     const [path, init] = fetch.mock.calls[0];
     expect(path).toBe("/api/v1/candidate/releases");
     expect(init?.signal).toBe(controller.signal);
@@ -126,6 +126,56 @@ describe("authenticated result-release interface", () => {
     expect(new Headers(init?.headers).get("X-PrufAI-Organisation-ID")).toBe(
       "org-a",
     );
+  });
+
+  it("preserves owned history and optional owner fields on the uncached candidate route", async () => {
+    const history = [
+      { id: "a", candidate_user_id: "current", status: "REVOKED" },
+      { id: "b", status: "SUPERSEDED" },
+    ];
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValue(json(history));
+    vi.stubGlobal("fetch", fetch);
+    expect(await releaseApi.candidateList("current")).toEqual(history);
+    const [path, init] = fetch.mock.calls[0];
+    expect(path).toBe("/api/v1/candidate/releases");
+    expect(init?.cache).toBe("no-store");
+    expect(new Headers(init?.headers).get("X-PrufAI-Organisation-ID")).toBe(
+      "org-a",
+    );
+  });
+
+  it.each(["RELEASED", "REVOKED", "SUPERSEDED", "BLOCKED"])(
+    "refuses the whole list before filtering a conflicting %s row",
+    async (effective_status) => {
+      const row = {
+        id: "same",
+        status: "RELEASED",
+        result_version_id: "same-version",
+      };
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          json([
+            { ...row, candidate_user_id: "current" },
+            { ...row, candidate_user_id: "other", effective_status },
+          ]),
+        ),
+      );
+      await expect(releaseApi.candidateList("current")).rejects.toThrow(
+        /^Released results could not be loaded\.$/,
+      );
+    },
+  );
+
+  it("requires an active candidate before loading any list", async () => {
+    const fetch = vi.fn().mockResolvedValue(json([]));
+    vi.stubGlobal("fetch", fetch);
+    await expect(releaseApi.candidateList(undefined)).rejects.toThrow(
+      /^Released results could not be loaded\.$/,
+    );
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("reads candidate detail and statement only through the owner-scoped authenticated endpoints", async () => {

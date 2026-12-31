@@ -13,6 +13,7 @@ import {
 
 export default function CandidateResultsPage() {
   const { user, organisationId } = useAuth();
+  const ownerId = user?.id;
   const restricted = pilotActive(user);
   const [list, setList] = useState<
     ResultRelease[] | "loading" | "offline" | "error"
@@ -105,7 +106,7 @@ export default function CandidateResultsPage() {
 
       pending = new AbortController();
       const { signal } = pending;
-      void releaseApi.candidateList(signal).then(
+      void releaseApi.candidateList(ownerId, signal).then(
         (items) => {
           if (!signal.aborted) setList(items);
         },
@@ -134,7 +135,7 @@ export default function CandidateResultsPage() {
       window.removeEventListener("online", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [reload]);
+  }, [reload, ownerId]);
 
   const results = Array.isArray(list) ? list : null;
   return (

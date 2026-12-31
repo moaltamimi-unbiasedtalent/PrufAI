@@ -6,7 +6,8 @@ import { useAuth } from "../../../lib/auth";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
-  releaseApi,
+  watchCandidateHistory,
+  type CandidateHistory,
   releaseStateMessage,
   type ResultRelease,
 } from "../../institution/releases/release-api";
@@ -15,9 +16,7 @@ export default function CandidateResultsPage() {
   const { user, organisationId } = useAuth();
   const ownerId = user?.id;
   const restricted = pilotActive(user);
-  const [list, setList] = useState<
-    ResultRelease[] | "loading" | "offline" | "error"
-  >("loading");
+  const [list, setList] = useState<CandidateHistory>("loading");
   const [reload, setReload] = useState(0);
   const heading = useRef<HTMLHeadingElement>(null);
   const retry = useRef<HTMLButtonElement>(null);
@@ -31,7 +30,7 @@ export default function CandidateResultsPage() {
     if (
       !user ||
       !organisationId ||
-      (result.candidate_user_id && result.candidate_user_id !== user.id) ||
+      result.candidate_user_id !== user.id ||
       (result.effective_status ?? result.status) !== "RELEASED"
     )
       return;
@@ -68,8 +67,6 @@ export default function CandidateResultsPage() {
   }, [list]);
 
   useEffect(() => {
-    let pending: AbortController | undefined;
-
     // Chromium can blur the action before pagehide. Record focus when it
     // arrives and cancel on a different control or a pointer press.
     function trackFocus(event: Event) {
@@ -88,52 +85,19 @@ export default function CandidateResultsPage() {
       }
     }
 
-    function refresh(event?: Event) {
-      pending?.abort();
+    const stop = watchCandidateHistory(ownerId, (next, boundary) => {
       if (retry.current && document.activeElement === retry.current)
         intent.current = "heading";
-      const online = navigator.onLine;
-      const clear = () => setList(online ? "loading" : "offline");
-      // Remove old release and appeal links before the browser can cache the page.
-      if (event) flushSync(clear);
-      else clear();
-      if (
-        !online ||
-        event?.type === "pagehide" ||
-        document.visibilityState !== "visible"
-      )
-        return;
-
-      pending = new AbortController();
-      const { signal } = pending;
-      void releaseApi.candidateList(ownerId, signal).then(
-        (items) => {
-          if (!signal.aborted) setList(items);
-        },
-        () => {
-          if (!signal.aborted) setList("error");
-        },
-      );
-    }
-
-    refresh();
+      if (boundary) flushSync(() => setList(next));
+      else setList(next);
+    });
     document.addEventListener("focusin", trackFocus);
     document.addEventListener("pointerdown", trackFocus);
-    window.addEventListener("pagehide", refresh);
-    window.addEventListener("pageshow", refresh);
-    window.addEventListener("offline", refresh);
-    window.addEventListener("online", refresh);
-    document.addEventListener("visibilitychange", refresh);
     return () => {
-      pending?.abort();
+      stop();
       intent.current = null;
       document.removeEventListener("focusin", trackFocus);
       document.removeEventListener("pointerdown", trackFocus);
-      window.removeEventListener("pagehide", refresh);
-      window.removeEventListener("pageshow", refresh);
-      window.removeEventListener("offline", refresh);
-      window.removeEventListener("online", refresh);
-      document.removeEventListener("visibilitychange", refresh);
     };
   }, [reload, ownerId]);
 

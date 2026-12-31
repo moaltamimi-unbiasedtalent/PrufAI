@@ -128,16 +128,33 @@ describe("authenticated result-release interface", () => {
     );
   });
 
-  it("preserves owned history and optional owner fields on the uncached candidate route", async () => {
+  const own = {
+    id: "first",
+    result_version_id: "version-a",
+    candidate_user_id: "current",
+    classification: "PRACTICE",
+    released_at: "2026-01-03T08:30:00Z",
+    status: "RELEASED",
+  };
+  const second = { ...own, id: "second", result_version_id: "version-b" };
+  const unavailable = /^Released results could not be loaded\.$/;
+
+  it("preserves owned history and permits replacements on later reads", async () => {
     const history = [
-      { id: "a", candidate_user_id: "current", status: "REVOKED" },
-      { id: "b", status: "SUPERSEDED" },
+      { ...own, status: "REVOKED" },
+      { ...second, status: "SUPERSEDED" },
+    ];
+    const replacement = [
+      { ...second, result_version_id: "new-version" },
+      { ...own, id: "new-release" },
     ];
     const fetch = vi
       .fn<typeof globalThis.fetch>()
-      .mockResolvedValue(json(history));
+      .mockResolvedValueOnce(json(history))
+      .mockResolvedValueOnce(json(replacement));
     vi.stubGlobal("fetch", fetch);
     expect(await releaseApi.candidateList("current")).toEqual(history);
+    expect(await releaseApi.candidateList("current")).toEqual(replacement);
     const [path, init] = fetch.mock.calls[0];
     expect(path).toBe("/api/v1/candidate/releases");
     expect(init?.cache).toBe("no-store");
@@ -149,32 +166,70 @@ describe("authenticated result-release interface", () => {
   it.each(["RELEASED", "REVOKED", "SUPERSEDED", "BLOCKED"])(
     "refuses the whole list before filtering a conflicting %s row",
     async (effective_status) => {
-      const row = {
-        id: "same",
-        status: "RELEASED",
-        result_version_id: "same-version",
-      };
       vi.stubGlobal(
         "fetch",
-        vi.fn().mockResolvedValue(
-          json([
-            { ...row, candidate_user_id: "current" },
-            { ...row, candidate_user_id: "other", effective_status },
-          ]),
-        ),
+        vi
+          .fn()
+          .mockResolvedValue(
+            json([
+              own,
+              { ...second, candidate_user_id: "other", effective_status },
+            ]),
+          ),
       );
       await expect(releaseApi.candidateList("current")).rejects.toThrow(
-        /^Released results could not be loaded\.$/,
+        unavailable,
       );
     },
   );
 
+  it.each(["candidate_user_id", "id", "result_version_id"])(
+    "requires an explicit, well-formed %s on every candidate row",
+    async (field) => {
+      for (const value of [
+        undefined,
+        null,
+        "",
+        " ",
+        42,
+        [],
+        {},
+        "bad/id",
+        "..",
+        "padded ",
+      ]) {
+        const row = { ...second, [field]: value, effective_status: "REVOKED" };
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json([own, row])));
+        await expect(releaseApi.candidateList("current")).rejects.toThrow(
+          unavailable,
+        );
+      }
+    },
+  );
+
+  it("refuses duplicate identities, malformed lists and contradictory eligibility", async () => {
+    for (const rows of [
+      null,
+      {},
+      [own, null],
+      [own, own],
+      [own, { ...second, id: own.id }],
+      [own, { ...second, result_version_id: own.result_version_id }],
+      [own, { ...second, effective_status: null }],
+      [own, { ...second, status: "REVOKED", effective_status: "RELEASED" }],
+    ]) {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(rows)));
+      await expect(releaseApi.candidateList("current")).rejects.toThrow(
+        unavailable,
+      );
+    }
+  });
+
   it("requires an active candidate before loading any list", async () => {
     const fetch = vi.fn().mockResolvedValue(json([]));
     vi.stubGlobal("fetch", fetch);
-    await expect(releaseApi.candidateList(undefined)).rejects.toThrow(
-      /^Released results could not be loaded\.$/,
-    );
+    for (const id of [undefined, "", "  "])
+      await expect(releaseApi.candidateList(id)).rejects.toThrow(unavailable);
     expect(fetch).not.toHaveBeenCalled();
   });
 

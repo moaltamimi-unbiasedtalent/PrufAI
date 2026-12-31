@@ -1,18 +1,29 @@
 "use client";
 
 import Link from "next/link";
-import React, { FormEvent, useEffect, useRef, useState } from "react";
+import React, {
+  FormEvent,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { flushSync } from "react-dom";
 import { useAuth } from "../../../../lib/auth";
 import {
-  releaseApi,
-  type ResultRelease,
+  watchCandidateHistory,
+  type CandidateHistory,
 } from "../../../institution/releases/release-api";
 import { appealApi } from "../../../institution/appeals/appeal-api";
 import css from "../../../institution/assessment.module.css";
 
 export default function CandidateAppealPage() {
   const { user } = useAuth();
-  const [releases, setReleases] = useState<ResultRelease[] | null>(null);
+  const [history, setHistory] = useState<CandidateHistory>("loading");
+  const heading = useRef<HTMLHeadingElement>(null);
+  const retry = useRef<HTMLButtonElement>(null);
+  const selector = useRef<HTMLSelectElement>(null);
+  const recovering = useRef(false);
   const [resultVersionId, setResultVersionId] = useState("");
   const [category, setCategory] = useState("");
   const [grounds, setGrounds] = useState("");
@@ -21,43 +32,63 @@ export default function CandidateAppealPage() {
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
   const operations = useRef<Record<string, string>>({});
+
   useEffect(() => {
-    let cancelled = false;
-    setReleases(null);
-    setError(null);
-    void releaseApi
-      .candidateList(user?.id)
-      .then((items) => {
-        if (cancelled) return;
-        const eligible = items.filter(
-          (item) => (item.effective_status ?? item.status) === "RELEASED",
-        );
-        setReleases(eligible);
-        const selected = new URLSearchParams(window.location.search).get(
-          "resultVersionId",
-        );
-        setResultVersionId((current) =>
-          selected &&
-          eligible.some((item) => item.result_version_id === selected)
-            ? selected
-            : eligible.some((item) => item.result_version_id === current)
-              ? current
-              : "",
-        );
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setResultVersionId("");
-        setError("Released results could not be loaded.");
-      });
-    return () => {
-      cancelled = true;
-    };
+    // A link may select its exact version on entry. Never replay that query
+    // against a later list or attach a retained draft to a replacement.
+    let requested =
+      reload === 0
+        ? new URLSearchParams(window.location.search).get("resultVersionId")
+        : null;
+    return watchCandidateHistory(user?.id, (next, boundary) => {
+      if (boundary) {
+        requested = null;
+        flushSync(() => {
+          setResultVersionId("");
+          setHistory(next);
+        });
+        return;
+      }
+      const eligible = Array.isArray(next)
+        ? next.filter(
+            (item) => (item.effective_status ?? item.status) === "RELEASED",
+          )
+        : next;
+      setHistory(eligible);
+      setResultVersionId(
+        requested &&
+          Array.isArray(eligible) &&
+          eligible.some((item) => item.result_version_id === requested)
+          ? requested
+          : "",
+      );
+      if (Array.isArray(eligible)) requested = null;
+    });
   }, [reload, user?.id]);
+
+  useLayoutEffect(() => {
+    if (!recovering.current || history === "loading") return;
+    recovering.current = false;
+    if (
+      document.visibilityState !== "visible" ||
+      document.activeElement !== heading.current
+    )
+      return;
+    const target = history === "error" ? retry.current : selector.current;
+    (target && !target.disabled ? target : heading.current)?.focus();
+  }, [history]);
+
+  const releases = Array.isArray(history) ? history : null;
+  const eligibleSelection = releases?.some(
+    (release) => release.result_version_id === resultVersionId,
+  );
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (
-      !resultVersionId ||
+      !eligibleSelection ||
+      !navigator.onLine ||
+      document.visibilityState !== "visible" ||
       !category.trim() ||
       !grounds.trim() ||
       busy ||
@@ -66,7 +97,11 @@ export default function CandidateAppealPage() {
       return;
     setBusy(true);
     setError(null);
-    const key = `${resultVersionId}:${category.trim()}:${grounds.trim()}`;
+    const key = JSON.stringify([
+      resultVersionId,
+      category.trim(),
+      grounds.trim(),
+    ]);
     const operation = (operations.current[key] ??= crypto.randomUUID());
     try {
       const appeal = await appealApi.submit(
@@ -76,11 +111,9 @@ export default function CandidateAppealPage() {
         operation,
       );
       setSubmitted(appeal.id);
-    } catch (cause) {
+    } catch {
       setError(
-        cause instanceof Error
-          ? cause.message
-          : "The appeal could not be confirmed. Retry with the same details.",
+        "The appeal could not be confirmed. Retry with the same details.",
       );
     } finally {
       setBusy(false);
@@ -91,20 +124,44 @@ export default function CandidateAppealPage() {
       <p>
         <Link href="/candidate/results">← My released results</Link>
       </p>
-      <h1>Appeal a released result</h1>
+      <h1 ref={heading} tabIndex={-1}>
+        Appeal a released result
+      </h1>
       <p>
         The appeal pins the exact released result version and checksum. A human
         reviews the request; submitting an appeal does not change your score.
       </p>
-      {error && (
+      {(history === "error" || error) && (
         <div className={css.error} role="alert">
-          <p>{error}</p>
-          <button onClick={() => setReload((value) => value + 1)}>
+          <p>
+            {history === "error"
+              ? "Released results could not be loaded."
+              : error}
+          </p>
+          <button
+            ref={retry}
+            onClick={() => {
+              // Keep a stable keyboard anchor while the button disappears.
+              // If the user moves away, the response must leave focus alone.
+              heading.current?.focus();
+              recovering.current = true;
+              // Remove Retry in this interaction, before Tab can land on it.
+              setHistory("loading");
+              setResultVersionId("");
+              setError(null);
+              setReload((value) => value + 1);
+            }}
+          >
             Reload released results
           </button>
         </div>
       )}
-      {!releases && !error && (
+      {history === "offline" && (
+        <p role="status">
+          You’re offline. Eligible results will refresh when you reconnect.
+        </p>
+      )}
+      {history === "loading" && (
         <p role="status">Loading your eligible released results…</p>
       )}
       {releases && !releases.length && (
@@ -115,9 +172,19 @@ export default function CandidateAppealPage() {
           className={`${css.card} ${css.form}`}
           onSubmit={(event) => void submit(event)}
         >
+          {!eligibleSelection &&
+            !busy &&
+            !submitted &&
+            (category || grounds) && (
+              <p role="status">
+                Your draft is here. Select a current result version before
+                submitting.
+              </p>
+            )}
           <label>
             Released result version
             <select
+              ref={selector}
               required
               value={resultVersionId}
               disabled={busy || Boolean(submitted)}
@@ -152,7 +219,7 @@ export default function CandidateAppealPage() {
               onChange={(event) => setGrounds(event.target.value)}
             />
           </label>
-          <button disabled={busy || Boolean(submitted) || !resultVersionId}>
+          <button disabled={busy || Boolean(submitted) || !eligibleSelection}>
             {submitted
               ? "Appeal submitted"
               : busy

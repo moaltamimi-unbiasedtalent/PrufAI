@@ -2,13 +2,12 @@ const { test, expect } = require("@playwright/test");
 
 const path = "/api/v1/candidate/exam-assignments";
 const outage = { status: 503, json: { detail: "private-assignment-detail" } };
-const assignment = {
-  id: "practice",
-  status: "ASSIGNED",
-  attempts: [],
-  maximum_attempts: 1,
-  lid_practice: { title: "Berlin practice" },
-};
+const before = "2030-05-01T09:59:00Z";
+const start = "2030-05-01T10:00:00Z";
+const end = "2030-05-01T10:00:01Z";
+const article = (page, name) => page.getByRole("article", { name, exact: true });
+const assignment = exam("practice", { lid_practice: { title: "Berlin practice" } });
+
 const available = { json: [assignment] };
 const retry = (page) => page.getByRole("button", { name: "Retry loading assignments" });
 const heading = (page) => page.getByRole("heading", { name: "Assignments", exact: true });
@@ -16,6 +15,7 @@ const region = (page) => page.getByRole("region", { name: "Assignments" });
 
 async function open(page, responses, schools = ["first"]) {
   const reads = [];
+  const user = crypto.randomUUID();
   let unexpected = 0;
   let echoed = false;
   page.on("console", (message) => {
@@ -29,7 +29,7 @@ async function open(page, responses, schools = ["first"]) {
     if (url.pathname === "/api/v1/auth/me")
       return route.fulfill({
         json: {
-          id: "candidate",
+          id: user,
           display_name: "Practice",
           v1_pilot_profile: "BERLIN_LID_SYNTHETIC",
           platform_permissions: [],
@@ -209,4 +209,164 @@ test("my exams cancels a held retry on another tab's account change", async ({ p
   } finally {
     held.resolve({ json: [] });
   }
+});
+
+function exam(id, changes = {}) {
+  return {
+    id,
+    status: "ASSIGNED",
+    available_from: null,
+    available_until: null,
+    maximum_attempts: 1,
+    attempts: [],
+    lid_practice: { title: id },
+    ...changes,
+  };
+}
+
+test("my exams only offers preparation inside an open assignment window", async ({ page }) => {
+  await page.clock.setFixedTime(new Date(start));
+  const rows = [
+    exam("Future", { available_from: end }),
+    exam("Elapsed", { available_until: before }),
+    exam("Boundary", { available_until: start }),
+    exam("Explicit", { status: "EXPIRED" }),
+    exam("Withdrawn", { status: "CANCELLED" }),
+    exam("Finished", { status: "COMPLETED" }),
+    exam("Open", { available_from: start, available_until: end, status: "AVAILABLE" }),
+  ];
+  const verify = await open(page, [{ json: rows }]);
+  await expect(region(page).getByRole("article")).toHaveCount(rows.length);
+  const links = region(page).getByRole("link");
+  expect(await links.count()).toBe(1);
+  await expect(links).toHaveAttribute("href", "/candidate/exams/de-assignment-Open");
+  for (const [i, label] of [
+    "Not yet available",
+    "Expired",
+    "Expired",
+    "Expired",
+    "Cancelled",
+    "Completed",
+    "Available",
+  ].entries()) {
+    await expect(article(page, rows[i].id).getByText("Status: " + label, { exact: true })).toBeVisible();
+  }
+  await verify("first");
+});
+
+test("my exams updates at both boundaries without a reload or lost focus", async ({ page }) => {
+  await page.clock.install({ time: new Date(before) });
+  await page.clock.pauseAt(new Date(start));
+  const row = exam("Window", { available_from: end, available_until: "2030-05-01T10:00:02Z" });
+  const verify = await open(page, [{ json: [row, assignment] }]);
+  const card = article(page, "Window");
+  const link = card.getByRole("link");
+  await expect(card.getByText("Status: Not yet available")).toBeVisible();
+  expect(await link.count()).toBe(0);
+  await page.clock.runFor(999);
+  await expect(link).toHaveCount(0);
+  await page.clock.runFor(1);
+  await expect(link).toHaveAccessibleName("Prepare exam for Window");
+  await link.focus();
+  await page.clock.runFor(999);
+  await expect(link).toBeFocused();
+  await page.clock.runFor(1);
+  await expect(card.getByText("Status: Expired")).toBeVisible();
+  await expect(link).toHaveCount(0);
+  await expect(card).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(article(page, "Berlin practice").getByRole("link")).toBeFocused();
+  await verify("first");
+});
+
+test("my exams explains invalid dates and unavailable actions at narrow widths", async ({ page }) => {
+  await page.clock.setFixedTime(new Date(start));
+  const verify = await open(page, [
+    {
+      json: [
+        exam("Unknown", { available_until: undefined }),
+        exam("Invalid", { available_from: "2030-02-30T06:00:00Z" }),
+        exam("Reversed", { available_from: end, available_until: start }),
+        exam("Later", { available_from: end }),
+        assignment,
+      ],
+    },
+  ]);
+  await expect(region(page).getByRole("article")).toHaveCount(5);
+  expect(await region(page).getByRole("link").count()).toBe(1);
+  for (const title of ["Unknown", "Invalid", "Reversed"]) {
+    await expect(article(page, title)).toHaveAccessibleDescription(
+      /Availability unknown.*contact your institution/i,
+    );
+  }
+  await expect(region(page)).not.toContainText("Invalid Date");
+  const later = article(page, "Later");
+  await expect(later).toHaveAccessibleDescription(/Not yet available.*opens/i);
+  await expect(later.locator("time")).toHaveAttribute("datetime", new Date(end).toISOString());
+  for (const [width, zoom] of [
+    [1280, "1"],
+    [320, "1"],
+    [640, "2"],
+  ]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.getByRole("main").evaluate((el, scale) => (el.style.zoom = scale), zoom);
+    await expect(later.locator("time")).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  }
+  await page.getByRole("link", { name: "View released results" }).focus();
+  await page.keyboard.press("Tab");
+  await expect(article(page, "Berlin practice").getByRole("link")).toBeFocused();
+  await verify("first");
+});
+
+test("my exams retains valid attempt routes independently of new preparation", async ({ page }) => {
+  await page.clock.setFixedTime(new Date(start));
+  const states = ["READY", "IN_PROGRESS", "SUBMITTED", "EXPIRED"];
+  const rows = states.map((status) =>
+    exam(status, {
+      available_until: start,
+      status: status === "SUBMITTED" ? "COMPLETED" : "ASSIGNED",
+      attempts: [{ id: "saved", attempt_number: 1, status }],
+    }),
+  );
+  rows.push(exam("generic", { lid_practice: null, attempts: rows[0].attempts }));
+  const verify = await open(page, [{ json: rows }]);
+  await expect(region(page).getByRole("article")).toHaveCount(5);
+  expect(
+    await region(page)
+      .getByRole("link", { name: /^Prepare exam/ })
+      .count(),
+  ).toBe(0);
+  for (const [index, label] of ["Continue preparation", "Resume", "View submitted state"].entries()) {
+    await expect(
+      article(page, states[index]).getByRole("link", { name: label + " for " + states[index] }),
+    ).toHaveAttribute("href", "/candidate/exams/de-saved");
+  }
+  await expect(article(page, "EXPIRED").getByRole("link")).toHaveCount(0);
+  await expect(article(page, "Exam assignment").getByRole("link")).toHaveAttribute(
+    "href",
+    "/candidate/exams/saved",
+  );
+  await verify("first");
+});
+
+test("my exams counts prior attempts before offering new preparation", async ({ page }) => {
+  const attempts = [{ id: "prior", attempt_number: 1, status: "EXPIRED" }];
+  const verify = await open(page, [
+    {
+      json: [
+        exam("Used", { attempts }),
+        exam("Remaining", { attempts, maximum_attempts: 2 }),
+        exam("Unknown", { maximum_attempts: 0 }),
+      ],
+    },
+  ]);
+  await expect(region(page).getByRole("article")).toHaveCount(3);
+  expect(await region(page).getByRole("link").allTextContents()).toEqual(["Prepare exam for Remaining"]);
+  await expect(article(page, "Remaining").getByRole("link")).toHaveAttribute(
+    "href",
+    "/candidate/exams/de-assignment-Remaining",
+  );
+  await expect(article(page, "Used")).toHaveAccessibleDescription(/no attempts remaining/i);
+  await verify("first");
 });

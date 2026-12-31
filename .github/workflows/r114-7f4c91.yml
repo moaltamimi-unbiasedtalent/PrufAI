@@ -1,0 +1,182 @@
+name: R114 order faf8432 7f4c91
+'on':
+  push:
+    branches:
+      - diagnostic/r114-redis-order-faf8432-7f4c91
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  order:
+    # The quoted zero is a disabled operator pin. Compare serialized IDs as strings.
+    if: >-
+      toJSON(github.actor_id) == '"0"' && github.actor_id != '0' &&
+      toJSON(github.event.sender.id) == github.actor_id &&
+      github.actor != '' && github.actor == github.triggering_actor &&
+      github.event.sender.type == 'User' && github.actor == github.event.sender.login &&
+      github.repository == 'moaltamimi-unbiasedtalent/PrufAI' &&
+      github.event.repository.id == 1400265807 &&
+      github.event.repository.visibility == 'public' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/diagnostic/r114-redis-order-faf8432-7f4c91' &&
+      github.event.created == true &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.event.after == github.sha &&
+      github.workflow_sha == github.sha &&
+      github.run_number == '1' && github.run_attempt == '1'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        arm: [A, B]
+    name: R114-${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARM: ${{ matrix.arm }}
+      SOURCE_SHA: faf8432189cafc12d604748718b26857b3a1fcd3
+      SOURCE_TREE: bbf0870da1ec31a054f8d407fd1c8c93f94ffc19
+      DRIVER: control/.github/diagnostics/r114.py
+    steps:
+      - name: Require standard hosted Linux without debug
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          test "$GITHUB_REPOSITORY_ID" = 1400265807
+          test -z "${RUNNER_DEBUG:-}"
+          test "$(uname -m)" = x86_64
+          # Actions folds case and coerces values. Recheck exact types and spelling before checkout.
+          /usr/bin/python3 -I -B -S - <<'PYTHON' >/dev/null 2>&1
+          import json, os, re, sys
+          with open(os.environ["GITHUB_EVENT_PATH"], "rb") as event:
+              sender = json.load(event)["sender"]
+          login = os.environ["GITHUB_ACTOR"]
+          if not (
+              type(sender["id"]) is int
+              and re.fullmatch(r"[1-9][0-9]{0,14}", str(sender["id"]))
+              and str(sender["id"]) == os.environ["GITHUB_ACTOR_ID"]
+              and sender["type"] == "User"
+              and len(login) <= 39 and re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", login)
+              and login == os.environ["GITHUB_TRIGGERING_ACTOR"] == sender["login"]
+          ):
+              sys.exit(1)
+          PYTHON
+          umask 077
+          mkdir "$RUNNER_TEMP/r114"
+
+      - name: Check out diagnostic revision
+        timeout-minutes: 2
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: control
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check out original merge
+        timeout-minutes: 2
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: faf8432189cafc12d604748718b26857b3a1fcd3
+          path: tested
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Require one direct child and exactly two added files
+        id: guard
+        timeout-minutes: 1
+        run: |
+          test -f "$DRIVER" && test ! -L "$DRIVER" || exit 1
+          test "$(git -C control rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C control log -1 --format=%P)" = "$SOURCE_SHA"
+          test "$(git -C tested rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C tested rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git -C control ls-tree --format='%(objectmode)' HEAD .github/diagnostics/r114.py)" = 100644
+          test "$(git -C control diff --no-renames --name-status "$SOURCE_SHA" HEAD)" = \
+            $'A\t.github/diagnostics/r114.py\nA\t.github/workflows/r114-7f4c91.yml'
+          /usr/bin/python3 -I -B -S "$DRIVER" guard >/dev/null 2>&1
+
+      - name: Verify the runner and prepare the pinned workload
+        id: prepare
+        timeout-minutes: 14
+        run: /usr/bin/python3 -I -B -S "$DRIVER" prepare >/dev/null 2>&1
+
+      - name: Publish only the validated readiness receipt
+        id: ready
+        timeout-minutes: 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ready-${{ matrix.arm }}.json
+          path: ${{ runner.temp }}/r114/public/ready-${{ matrix.arm }}.json
+          archive: false
+          overwrite: false
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Compare both readiness receipts
+        timeout-minutes: 2
+        env:
+          READ_TOKEN: ${{ github.token }}
+          OWN_ID: ${{ steps.ready.outputs.artifact-id }}
+          OWN_DIGEST: ${{ steps.ready.outputs.artifact-digest }}
+        run: /usr/bin/python3 -I -B -S "$DRIVER" compare >/dev/null 2>&1
+
+      - name: Publish only the validated pair acknowledgement
+        id: ack
+        timeout-minutes: 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ack-${{ matrix.arm }}.json
+          path: ${{ runner.temp }}/r114/public/ack-${{ matrix.arm }}.json
+          archive: false
+          overwrite: false
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Verify both acknowledgements and issue local permit
+        timeout-minutes: 1
+        env:
+          READ_TOKEN: ${{ github.token }}
+          OWN_ID: ${{ steps.ack.outputs.artifact-id }}
+          OWN_DIGEST: ${{ steps.ack.outputs.artifact-digest }}
+        run: /usr/bin/python3 -I -B -S "$DRIVER" release >/dev/null 2>&1
+
+      - name: Run only the assigned order once
+        id: measure
+        timeout-minutes: 2
+        run: /usr/bin/python3 -I -B -S "$DRIVER" measure >/dev/null 2>&1
+
+      - name: Verify ownership and clean up
+        id: cleanup
+        if: ${{ always() && steps.guard.outcome == 'success' }}
+        timeout-minutes: 2
+        run: /usr/bin/python3 -I -B -S "$DRIVER" cleanup >/dev/null 2>&1
+
+      - name: Validate and seal a minimal result
+        id: seal
+        if: ${{ always() && steps.guard.outcome == 'success' }}
+        timeout-minutes: 1
+        env:
+          PREPARED: ${{ steps.prepare.outcome }}
+          MEASURED: ${{ steps.measure.outcome }}
+          CLEANED: ${{ steps.cleanup.outcome }}
+        run: /usr/bin/python3 -I -B -S "$DRIVER" seal >/dev/null 2>&1
+
+      - name: Retain only the validated result
+        if: ${{ always() && steps.seal.outcome == 'success' }}
+        timeout-minutes: 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: result-${{ matrix.arm }}.json
+          path: ${{ runner.temp }}/r114/public/result-${{ matrix.arm }}.json
+          archive: false
+          overwrite: false
+          if-no-files-found: error
+          retention-days: 7

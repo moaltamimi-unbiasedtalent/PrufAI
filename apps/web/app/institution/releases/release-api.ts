@@ -172,10 +172,12 @@ export const releaseApi = {
         body: JSON.stringify({ reason, operation_id: operationId }),
       },
     ),
-  async candidateList(candidateId: string | undefined) {
+  async candidateList(candidateId: string | undefined, signal?: AbortSignal) {
     const unavailable = "Released results could not be loaded.";
     if (!candidateId) throw new Error(unavailable);
-    const rows = await request<ResultRelease[]>("/api/v1/candidate/releases");
+    const rows = await request<ResultRelease[]>("/api/v1/candidate/releases", {
+      signal,
+    });
     // Validate the entire history before either page filters or selects a version.
     if (
       rows.some(

@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { candidateApi, type RuntimeState } from "./app/candidate/api";
+import {
+  candidateApi,
+  type CandidateAssignment,
+  type RuntimeState,
+} from "./app/candidate/api";
+
+import { assignmentView } from "./app/candidate/assignment-view";
 
 const runtime = (status: string): RuntimeState => ({
   attempt_id: "attempt-1",
@@ -142,5 +148,135 @@ describe("candidate API flow boundary", () => {
       "POST /api/v1/candidate/exam-attempts/attempt-1/submit",
     ]);
     expect(calls[4].body).toContain("operation-1");
+  });
+});
+
+describe("My exams assignment presentation", () => {
+  const instant = "2030-05-01T10:00:00Z";
+  const now = Date.parse(instant);
+  const from = "2030-05-01T12:00:00+02:00";
+  const until = "2030-05-01T10:01:00Z";
+  const row: CandidateAssignment = {
+    id: "reading",
+    status: "ASSIGNED",
+    available_from: null,
+    available_until: null,
+    maximum_attempts: 1,
+    attempts: [],
+  };
+  const view = (changes: Partial<CandidateAssignment>, time = now) =>
+    assignmentView({ ...row, ...changes }, time);
+  const attempt = (status: string) => ({
+    id: "prior",
+    status,
+    attempt_number: 1,
+  });
+
+  it("uses the same half-open interval for the status, action and next transition", () => {
+    const bounds = { available_from: from, available_until: until };
+    expect(view(bounds, now - 1)).toMatchObject({
+      status: "Not yet available",
+      nextChange: now,
+    });
+    expect(view(bounds, now - 1).href).toBeUndefined();
+    expect(view(bounds)).toMatchObject({
+      status: "Available",
+      href: "/candidate/exams/assignment-reading",
+      nextChange: Date.parse(until),
+    });
+    expect(view(bounds, Date.parse(until) - 1).label).toBe("Prepare exam");
+    const ended = view(bounds, Date.parse(until));
+    expect(ended.status).toBe("Expired");
+    expect(ended.href).toBeUndefined();
+    expect(ended.nextChange).toBeUndefined();
+  });
+
+  it("only explicit null denotes an unbounded side and a fractional start cannot open early", () => {
+    expect(view({}).label).toBe("Prepare exam");
+    expect(view({ available_until: until }).label).toBe("Prepare exam");
+    expect(view({ available_from: instant, status: "AVAILABLE" }).label).toBe(
+      "Prepare exam",
+    );
+    const micro = { available_from: "2030-05-01T10:00:00.000001+00:00" };
+    expect(view(micro).nextChange).toBe(now + 1);
+    expect(view(micro).href).toBeUndefined();
+    expect(view(micro, now + 1).label).toBe("Prepare exam");
+  });
+
+  it.each([
+    undefined,
+    "",
+    "tomorrow",
+    "2030-05-01",
+    "2030-02-29T04:00:00Z",
+    "2030-05-01T10:00:00",
+    "2030-05-01T24:00:00Z",
+    "2030-01-01T10:00:00+24:00",
+  ])("does not grant preparation from malformed dates (%s)", (bad) => {
+    for (const changes of [{ available_from: bad }, { available_until: bad }]) {
+      const current = view(changes);
+      expect(current.status).toBe("Availability unknown");
+      expect(current.href).toBeUndefined();
+      expect(current.nextChange).toBeUndefined();
+    }
+  });
+
+  it("rejects reversed and empty windows", () => {
+    for (const available_from of [from, until]) {
+      expect(view({ available_from, available_until: instant }).status).toBe(
+        "Availability unknown",
+      );
+    }
+  });
+
+  it.each(["CANCELLED", "EXPIRED", "COMPLETED"] as const)(
+    "never creates a new route for %s",
+    (status) => {
+      const current = view({ status, available_from: until });
+      expect(current.status.toUpperCase()).toBe(status);
+      expect(current.href).toBeUndefined();
+      expect(current.nextChange).toBeUndefined();
+    },
+  );
+
+  it.each([
+    ["READY", "Continue preparation"],
+    ["IN_PROGRESS", "Resume"],
+    ["SUBMITTED", "View submitted state"],
+  ])(
+    "uses the %s attempt instead of offering another slot",
+    (status, label) => {
+      const current = view({
+        attempts: [attempt(status)],
+        available_until: instant,
+      });
+      expect(current).toMatchObject({ label, href: "/candidate/exams/prior" });
+      expect(current.nextChange).toBeUndefined();
+    },
+  );
+
+  it("counts every used slot and never links back to a spent attempt", () => {
+    const attempts = [attempt("EXPIRED")];
+    expect(view({ attempts }).href).toBeUndefined();
+    expect(view({ attempts, maximum_attempts: 2 }).href).toBe(
+      "/candidate/exams/assignment-reading",
+    );
+    expect(
+      view({ attempts, maximum_attempts: 2, available_until: instant }).href,
+    ).toBeUndefined();
+    expect(
+      view({
+        attempts: [
+          ...attempts,
+          { id: "last", status: "READY", attempt_number: 2 },
+        ],
+        maximum_attempts: 2,
+      }).href,
+    ).toBe("/candidate/exams/last");
+    for (const maximum_attempts of [0, -1, 1.5, NaN])
+      expect(view({ maximum_attempts }).href).toBeUndefined();
+    expect(
+      view({ attempts: [attempt("UNKNOWN")], maximum_attempts: 2 }).href,
+    ).toBeUndefined();
   });
 });

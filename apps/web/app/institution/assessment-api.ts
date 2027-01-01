@@ -134,18 +134,23 @@ export const assessmentApi = {
     request<AssignmentInspection[]>(`${organisation(org)}/exam-assignments`),
   options: (org: string) =>
     request<AssignmentOptions>(`${organisation(org)}/exam-assignment-options`),
-  assign: (org: string, candidateId: string, examVersionId: string) =>
-    request<{ id: string; status: string }>(
+  assign: async (org: string, candidateId: string, examVersionId: string) => {
+    const response = await authenticatedFetch(
       `${organisation(org)}/exam-assignments`,
       {
         method: "POST",
+        redirect: "error",
         body: JSON.stringify({
           candidate_user_id: candidateId,
           exam_version_id: examVersionId,
           maximum_attempts: 1,
         }),
       },
-    ),
+    );
+    // Only the creation response confirms a write. Never replay a redirected POST.
+    if (response.status !== 201) throw new AssessmentApiError(response.status);
+    return (await response.json()) as { id: string; status: string };
+  },
   score: (org: string, attemptId: string) =>
     request<{ id: string; status: string; checksum: string }>(
       `${organisation(org)}/exam-attempts/${attemptId}/score`,

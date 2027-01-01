@@ -57,6 +57,13 @@ export default function CandidatePage() {
       retry.current?.focus();
   }, [list]);
 
+  function reloadAssignments() {
+    // The trigger disappears while loading. Keep Tab at the start of the
+    // updated list and retire the previous actions before the read begins.
+    heading.current?.focus();
+    setList("loading");
+  }
+
   const assignments = Array.isArray(list) ? list : [];
   const views = useAssignmentViews(assignments);
 
@@ -85,14 +92,7 @@ export default function CandidatePage() {
               Assignments are unavailable right now. Check your connection and
               try again.
             </p>
-            <button
-              type="button"
-              ref={retry}
-              onClick={() => {
-                heading.current?.focus();
-                setList("loading");
-              }}
-            >
+            <button type="button" ref={retry} onClick={reloadAssignments}>
               Retry loading assignments
             </button>
           </>
@@ -177,6 +177,11 @@ export default function CandidatePage() {
             );
           })}
         </ul>
+        {Array.isArray(list) && (
+          <button type="button" onClick={reloadAssignments}>
+            Refresh assignments
+          </button>
+        )}
       </section>
     </main>
   );

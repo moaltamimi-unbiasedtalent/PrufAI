@@ -13,6 +13,7 @@ import {
 import { releaseApi, type ResultRelease } from "../../releases/release-api";
 import css from "../../assessment.module.css";
 import { AssessmentEvidence } from "../../assessment-evidence";
+import { matchesRun, messages, readProblem, validHistory } from "./history";
 
 export default function ResultReviewPage({
   params,
@@ -24,9 +25,9 @@ export default function ResultReviewPage({
   const [versions, setVersions] = useState<ResultVersion[] | null>(null);
   const [releases, setReleases] = useState<ResultRelease[]>([]);
   const [selectedId, setSelectedId] = useState("");
-  const [run, setRun] = useState<ScoringRun | null>(null);
-  const [runError, setRunError] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [loadedRun, setRun] = useState<ScoringRun | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [error, setError] = useState<keyof typeof messages | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -35,15 +36,22 @@ export default function ResultReviewPage({
   useEffect(() => {
     let cancelled = false;
     setVersions(null);
+    setReleases([]);
+    setRun(null);
     setError(null);
     if (!organisationId || !allowed) return;
     void params
       .then(async ({ resultId }) => {
+        if (cancelled) return;
         const [items, history] = await Promise.all([
           assessmentApi.versions(organisationId, resultId),
           releaseApi.list(organisationId),
         ]);
         if (cancelled) return;
+        if (!validHistory(resultId, items, history)) {
+          setError("invalid");
+          return;
+        }
         const sorted = [...items].sort(
           (a, b) => b.version_number - a.version_number,
         );
@@ -60,12 +68,7 @@ export default function ResultReviewPage({
         );
       })
       .catch((cause: unknown) => {
-        if (!cancelled)
-          setError(
-            cause instanceof Error
-              ? cause.message
-              : "Result history could not be loaded.",
-          );
+        if (!cancelled) setError(readProblem(cause));
       });
     return () => {
       cancelled = true;
@@ -77,30 +80,38 @@ export default function ResultReviewPage({
   const latest = Boolean(
     version && versions?.[0]?.result_version_id === version.result_version_id,
   );
+  const run =
+    version && loadedRun && matchesRun(loadedRun, version) ? loadedRun : null;
+
+  // A refresh replaces the version object. Depending on reload as well would
+  // fetch the old run before the refreshed history arrives.
   useEffect(() => {
     let cancelled = false;
-    setRun(null);
-    setRunError(null);
     if (!organisationId || !version?.scoring_run_id || !allowed) return;
     void assessmentApi
       .scoringRun(organisationId, version.scoring_run_id)
       .then((value) => {
-        if (!cancelled) setRun(value);
+        if (cancelled) return;
+        if (matchesRun(value, version)) setRun(value);
+        else setError("invalid");
       })
       .catch((cause: unknown) => {
-        if (!cancelled)
-          setRunError(
-            cause instanceof Error
-              ? cause.message
-              : "The exact scoring run is unavailable.",
-          );
+        if (!cancelled) setError(readProblem(cause));
       });
     return () => {
       cancelled = true;
     };
-  }, [allowed, organisationId, version?.scoring_run_id, reload]);
+  }, [allowed, organisationId, version]);
+
+  function refresh(event: React.MouseEvent<HTMLButtonElement>) {
+    if (document.activeElement === event.currentTarget)
+      heading.current?.focus();
+    setNotice(null);
+    setReload((value) => value + 1);
+  }
+
   async function act(action: "review" | "approve" | "release") {
-    if (!organisationId || !version || busy) return;
+    if (!organisationId || !version || !run || busy) return;
     const available = resultActions(version, latest, permissions);
     if (
       (action === "review" && !available.requestReview) ||
@@ -135,12 +146,8 @@ export default function ResultReviewPage({
         return;
       }
       setReload((value) => value + 1);
-    } catch (cause) {
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : "The result action could not be confirmed. Refresh before continuing.",
-      );
+    } catch {
+      setError("action");
     } finally {
       setBusy(false);
     }
@@ -154,7 +161,9 @@ export default function ResultReviewPage({
       <p>
         <Link href="/institution/overview">← Institution inspection</Link>
       </p>
-      <h1>Result review and release</h1>
+      <h1 ref={heading} tabIndex={-1}>
+        Result review and release
+      </h1>
       <p>
         Inspect the persisted deterministic score and exact version before human
         approval. Release and Statement of Results issuance are separate
@@ -168,13 +177,13 @@ export default function ResultReviewPage({
         <>
           {error && (
             <div className={css.error} role="alert">
-              <p>{error}</p>
-              <button onClick={() => setReload((value) => value + 1)}>
-                Refresh result
-              </button>
+              <p>{messages[error]}</p>
+              {error !== "denied" && (
+                <button onClick={refresh}>Refresh result</button>
+              )}
             </div>
           )}
-          {notice && (
+          {notice && !error && (
             <p className={css.notice} role="status">
               {notice}
             </p>
@@ -183,26 +192,36 @@ export default function ResultReviewPage({
             <p role="status">Loading persisted result versions…</p>
           )}
           {versions && !versions.length && (
-            <p>No result versions are available.</p>
+            <p role="status">No result versions are available.</p>
           )}
-          {version && (
+          {version && !error && (
+            <label className={css.form}>
+              Result version
+              <select
+                value={selectedId}
+                style={{ minWidth: 0 }}
+                onChange={(event) => {
+                  if (event.target.value === selectedId) return;
+                  setRun(null);
+                  setSelectedId(event.target.value);
+                }}
+              >
+                {versions?.map((item) => (
+                  <option
+                    key={item.result_version_id}
+                    value={item.result_version_id}
+                  >
+                    Version {item.version_number} · {item.status}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {version && !error && !run && (
+            <p role="status">Loading pinned scoring run…</p>
+          )}
+          {version && !error && run && (
             <>
-              <label className={css.form}>
-                Result version
-                <select
-                  value={selectedId}
-                  onChange={(event) => setSelectedId(event.target.value)}
-                >
-                  {versions?.map((item) => (
-                    <option
-                      key={item.result_version_id}
-                      value={item.result_version_id}
-                    >
-                      Version {item.version_number} · {item.status}
-                    </option>
-                  ))}
-                </select>
-              </label>
               <section className={css.card}>
                 <h2>Persisted result</h2>
                 <p>
@@ -239,27 +258,19 @@ export default function ResultReviewPage({
               </section>
               <section className={css.card}>
                 <h2>Exact ScoringRun</h2>
-                {runError ? (
-                  <p role="alert">{runError}</p>
-                ) : !run ? (
-                  <p role="status">Loading pinned scoring run…</p>
-                ) : (
-                  <dl className={css.provenance}>
-                    <dt>Run reference</dt>
-                    <dd>{run.id}</dd>
-                    <dt>State</dt>
-                    <dd>{run.status}</dd>
-                    <dt>Engine</dt>
-                    <dd>{run.scoring_engine}</dd>
-                    <dt>Checksum</dt>
-                    <dd>{run.checksum}</dd>
-                    <dt>Response-set checksum</dt>
-                    <dd>{run.response_set_checksum}</dd>
-                  </dl>
-                )}
-                <button onClick={() => setReload((value) => value + 1)}>
-                  Refresh evidence
-                </button>
+                <dl className={css.provenance}>
+                  <dt>Run reference</dt>
+                  <dd>{run.id}</dd>
+                  <dt>State</dt>
+                  <dd>{run.status}</dd>
+                  <dt>Engine</dt>
+                  <dd>{run.scoring_engine}</dd>
+                  <dt>Checksum</dt>
+                  <dd>{run.checksum}</dd>
+                  <dt>Response-set checksum</dt>
+                  <dd>{run.response_set_checksum}</dd>
+                </dl>
+                <button onClick={refresh}>Refresh evidence</button>
               </section>
               <AssessmentEvidence components={version.assessment_components} />
               <details className={css.card}>

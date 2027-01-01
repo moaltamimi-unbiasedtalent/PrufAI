@@ -3,7 +3,7 @@
 import Link from "next/link";
 import React, { useEffect, useRef, useState } from "react";
 import { candidateApi, type CandidateAssignment } from "./api";
-import { assignmentView } from "./assignment-view";
+import { useAssignmentViews } from "./use-assignment-views";
 
 function LocalTime({ ms }: { ms: number }) {
   const date = new Date(ms);
@@ -26,7 +26,6 @@ export default function CandidatePage() {
   const [list, setList] = useState<"loading" | "error" | CandidateAssignment[]>(
     "loading",
   );
-  const [now, setNow] = useState(Date.now);
   const heading = useRef<HTMLHeadingElement>(null);
   const retry = useRef<HTMLButtonElement>(null);
 
@@ -41,7 +40,6 @@ export default function CandidatePage() {
       .assignments(signal)
       .then((rows) => {
         if (signal.aborted) return;
-        setNow(Date.now());
         setList(Array.isArray(rows) ? rows : "error");
       })
       .catch(() => {
@@ -60,30 +58,7 @@ export default function CandidatePage() {
   }, [list]);
 
   const assignments = Array.isArray(list) ? list : [];
-  const views = assignments.map((row) => assignmentView(row, now));
-  const nextChange = views.reduce(
-    (first, view) => Math.min(first, view.nextChange ?? Infinity),
-    Infinity,
-  );
-
-  useEffect(() => {
-    if (!Array.isArray(list)) return;
-    const update = () => setNow(Date.now());
-    // One timer for the next boundary, capped at the browser timeout limit.
-    const timer = Number.isFinite(nextChange)
-      ? window.setTimeout(
-          update,
-          Math.min(2147483647, Math.max(0, nextChange - Date.now())),
-        )
-      : undefined;
-    document.addEventListener("visibilitychange", update);
-    window.addEventListener("pageshow", update);
-    return () => {
-      window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", update);
-      window.removeEventListener("pageshow", update);
-    };
-  }, [list, now, nextChange]);
+  const views = useAssignmentViews(assignments);
 
   return (
     <main style={{ maxWidth: 960, margin: "0 auto", padding: "3rem 1.5rem" }}>

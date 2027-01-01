@@ -21,6 +21,17 @@ function boundary(value: string | null): number | null {
 }
 
 type Presentation = {
+  kind:
+    | "prepare"
+    | "ready"
+    | "resume"
+    | "submitted"
+    | "cancelled"
+    | "completed"
+    | "expired"
+    | "unknown"
+    | "limit"
+    | "future";
   status: string;
   hint?: string;
   href?: string;
@@ -42,24 +53,37 @@ function decision(
   // server-side lifecycle, including the deadline for a running attempt.
   if (latest?.status === "READY")
     return {
+      kind: "ready",
       status: "Prepared",
       label: "Continue preparation",
       href: route + latest.id,
     };
   if (latest?.status === "IN_PROGRESS")
-    return { status: "In progress", label: "Resume", href: route + latest.id };
+    return {
+      kind: "resume",
+      status: "In progress",
+      label: "Resume",
+      href: route + latest.id,
+    };
   if (latest?.status === "SUBMITTED")
     return {
+      kind: "submitted",
       status: "Submitted",
       label: "View submitted state",
       href: route + latest.id,
     };
 
   const closed = "Contact your institution if you need help.";
-  if (status === "CANCELLED") return { status: "Cancelled", hint: closed };
+  if (status === "CANCELLED")
+    return { kind: "cancelled", status: "Cancelled", hint: closed };
   if (status === "COMPLETED")
-    return { status: "Completed", hint: "Check released results for updates." };
-  if (status === "EXPIRED") return { status: "Expired", hint: closed };
+    return {
+      kind: "completed",
+      status: "Completed",
+      hint: "Check released results for updates.",
+    };
+  if (status === "EXPIRED")
+    return { kind: "expired", status: "Expired", hint: closed };
   if (
     !window ||
     !Number.isInteger(limit) ||
@@ -70,9 +94,10 @@ function decision(
         !["EXPIRED", "CANCELLED", "INVALIDATED"].includes(attempt.status),
     )
   )
-    return { status: "Availability unknown", hint: closed };
+    return { kind: "unknown", status: "Availability unknown", hint: closed };
   if (attempts.length >= limit)
     return {
+      kind: "limit",
       status:
         latest?.status === "EXPIRED" ? "Expired" : "Attempt limit reached",
       hint: "No attempts remaining. " + closed,
@@ -80,13 +105,15 @@ function decision(
   const { from, until } = window;
   if (from !== null && now < from)
     return {
+      kind: "future",
       status: "Not yet available",
       hint: "Wait until the window opens.",
       nextChange: from,
     };
   if (until !== null && now >= until)
-    return { status: "Expired", hint: closed };
+    return { kind: "expired", status: "Expired", hint: closed };
   return {
+    kind: "prepare",
     status: "Available",
     label: "Prepare exam",
     href: route + "assignment-" + assignment.id,

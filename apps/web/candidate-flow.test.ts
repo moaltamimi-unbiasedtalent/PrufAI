@@ -280,3 +280,42 @@ describe("My exams assignment presentation", () => {
     ).toBeUndefined();
   });
 });
+
+describe("direct assignment preparation", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("can cancel an explicit creation without changing its request body", async () => {
+    const controller = new AbortController();
+    const calls: RequestInit[] = [];
+    vi.stubGlobal(
+      "fetch",
+      async (_input: RequestInfo | URL, init: RequestInit) => {
+        calls.push(init);
+        return Response.json({ id: "created" });
+      },
+    );
+    await candidateApi.createAttempt("assignment", "DE-BE", controller.signal);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe("POST");
+    expect(calls[0].signal).toBe(controller.signal);
+    expect(calls[0].body).toBe(JSON.stringify({ bundesland: "DE-BE" }));
+  });
+
+  it.each([
+    ["READY", "ready"],
+    ["IN_PROGRESS", "resume"],
+    ["SUBMITTED", "submitted"],
+    ["EXPIRED", "limit"],
+  ])("keeps %s distinct from new preparation", (status, kind) => {
+    const row: CandidateAssignment = {
+      id: "one",
+      status: "ASSIGNED",
+      available_from: null,
+      available_until: null,
+      attempts: [{ id: "prior", status, attempt_number: 1 }],
+      maximum_attempts: 1,
+    };
+    expect(assignmentView(row, 0).kind).toBe(kind);
+    expect(assignmentView({ ...row, attempts: [] }, 0).kind).toBe("prepare");
+  });
+});

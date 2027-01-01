@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { authenticatedFetch } from "../../../lib/api";
 import { useAuth } from "../../../lib/auth";
 import {
@@ -10,7 +10,16 @@ import {
   type AssignmentInspection,
 } from "../assessment-api";
 
+// Match the creation confirmation without coercing untrusted response values.
+function assignmentReference(value: unknown) {
+  return typeof value === "string" &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)
+    ? value
+    : null;
+}
+
 export default function InstitutionOverviewPage() {
+  const listId = useId();
   const { organisationId, permissions, user } = useAuth();
   const [assignments, setAssignments] = useState<AssignmentInspection[]>([]);
   const [message, setMessage] = useState("Loading institution assignments…");
@@ -181,9 +190,13 @@ export default function InstitutionOverviewPage() {
         {(projectionKey && loadedProjection === projectionKey
           ? assignments
           : []
-        ).map((assignment) => (
-          <li key={assignment.id} style={{ marginTop: "1rem" }}>
+        ).map((assignment, index) => (
+          <li
+            key={assignmentReference(assignment.id) ?? index}
+            style={{ marginTop: "1rem" }}
+          >
             <article
+              aria-labelledby={`${listId}-exam-${index} ${listId}-reference-${index}`}
               style={{
                 background: "white",
                 border: "1px solid #dce2ee",
@@ -191,7 +204,16 @@ export default function InstitutionOverviewPage() {
                 padding: "1.25rem",
               }}
             >
-              <h2>{assignment.exam_name ?? "Exam assignment"}</h2>
+              <h2 id={`${listId}-exam-${index}`}>
+                {assignment.exam_name ?? "Exam assignment"}
+              </h2>
+              <p
+                id={`${listId}-reference-${index}`}
+                style={{ overflowWrap: "anywhere" }}
+              >
+                <strong>Assignment reference:</strong>{" "}
+                {assignmentReference(assignment.id) ?? "Unavailable"}
+              </p>
               <p>
                 <strong>Candidate:</strong>{" "}
                 {assignment.candidate_name ?? assignment.candidate_user_id}

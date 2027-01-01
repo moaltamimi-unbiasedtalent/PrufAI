@@ -2,28 +2,33 @@
 
 import Link from "next/link";
 import { useEffect, useId, useRef, useState } from "react";
-import { authenticatedFetch } from "../../../lib/api";
 import { useAuth } from "../../../lib/auth";
 import {
   assessmentApi,
   canScoreAttempt,
   type AssignmentInspection,
 } from "../assessment-api";
+import { assignmentReference, readInspection } from "./inspection-read";
 
-// Match the creation confirmation without coercing untrusted response values.
-function assignmentReference(value: unknown) {
-  return typeof value === "string" &&
-    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)
-    ? value
-    : null;
-}
+const messages = {
+  denied:
+    "Your account is not permitted to inspect these assignments. Contact your institution administrator.",
+  offline:
+    "The connection was interrupted. Check your connection and retry assignments.",
+  unavailable:
+    "Assignments are temporarily unavailable. Retry in a moment. If this continues, contact support.",
+  invalid:
+    "The assignment list could not be verified. Retry assignments. If this continues, contact support.",
+  score: "Scoring could not be confirmed. Reload before retrying.",
+};
 
 export default function InstitutionOverviewPage() {
   const listId = useId();
   const { organisationId, permissions, user } = useAuth();
   const [assignments, setAssignments] = useState<AssignmentInspection[]>([]);
   const [message, setMessage] = useState("Loading institution assignments…");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<keyof typeof messages | null>(null);
+  const refresh = useRef<HTMLButtonElement>(null);
   const [reload, setReload] = useState(0);
   const [scoring, setScoring] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
@@ -53,43 +58,24 @@ export default function InstitutionOverviewPage() {
       return;
     }
     setMessage("Loading institution assignments…");
-    authenticatedFetch(
-      `/api/v1/organisations/${organisationId}/exam-assignments`,
-    )
-      .then(async (response) => {
-        if (!response.ok) {
-          if (response.status === 403) {
-            throw new Error(
-              "Your account is not permitted to inspect these assignments.",
-            );
-          }
-          throw new Error(
-            "Assignments could not be loaded. Check the API connection and retry.",
-          );
-        }
-        return (await response.json()) as AssignmentInspection[];
-      })
-      .then((rows) => {
-        if (!cancelled) {
-          setAssignments(rows);
-          setLoadedProjection(projectionKey);
-          setMessage(
-            rows.length
-              ? ""
-              : "No assignments are available in this institution.",
-          );
-        }
-      })
-      .catch((cause: unknown) => {
-        if (!cancelled) {
-          setMessage("");
-          setError(
-            cause instanceof Error
-              ? cause.message
-              : "Assignments could not be loaded.",
-          );
-        }
-      });
+    void readInspection(organisationId).then((rows) => {
+      if (cancelled || currentProjection.current !== projectionKey) return;
+      if (typeof rows === "string") {
+        setMessage("");
+        setActionMessage(null);
+        setError(rows);
+        return;
+      }
+      setAssignments(rows);
+      setLoadedProjection(projectionKey);
+      setMessage(
+        rows.length
+          ? reload
+            ? "Assignments refreshed."
+            : ""
+          : "No assignments are available in this institution.",
+      );
+    });
     return () => {
       cancelled = true;
     };
@@ -99,6 +85,7 @@ export default function InstitutionOverviewPage() {
     if (
       !projectionKey ||
       loadedProjection !== projectionKey ||
+      document.activeElement !== document.body ||
       !assignments.length
     )
       return;
@@ -132,16 +119,16 @@ export default function InstitutionOverviewPage() {
         `Scoring run ${run.id} completed with state ${run.status}. Inspect the persisted result below before requesting human review.`,
       );
       setReload((value) => value + 1);
-    } catch (cause) {
-      if (currentProjection.current !== projectionKey) return;
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : "Scoring could not be confirmed. Reload before retrying.",
-      );
+    } catch {
+      if (currentProjection.current === projectionKey) setError("score");
     } finally {
       if (currentProjection.current === projectionKey) setScoring(null);
     }
+  }
+
+  function refreshAssignments() {
+    setActionMessage(null);
+    setReload((value) => value + 1);
   }
 
   return (
@@ -169,18 +156,30 @@ export default function InstitutionOverviewPage() {
         Result status and outcome below come directly from the governed API.
       </p>
       {message && <p role="status">{message}</p>}
-      {actionMessage && <p role="status">{actionMessage}</p>}
+      {actionMessage && loadedProjection === projectionKey && (
+        <p role="status">{actionMessage}</p>
+      )}
       <p>
-        <button type="button" onClick={() => setReload((value) => value + 1)}>
+        <button ref={refresh} type="button" onClick={refreshAssignments}>
           Refresh assignments
         </button>
       </p>
       {error && (
         <div role="alert">
-          <p>{error}</p>
-          <button type="button" onClick={() => setReload((value) => value + 1)}>
-            Retry assignments
-          </button>
+          <p>{messages[error]}</p>
+          {error !== "denied" && (
+            <button
+              type="button"
+              onClick={(event) => {
+                // Move focus before Retry disappears. Never reclaim it when the read finishes.
+                if (document.activeElement === event.currentTarget)
+                  refresh.current?.focus();
+                refreshAssignments();
+              }}
+            >
+              Retry assignments
+            </button>
+          )}
         </div>
       )}
       <ul

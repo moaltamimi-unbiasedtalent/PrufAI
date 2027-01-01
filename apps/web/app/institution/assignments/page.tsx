@@ -1,19 +1,36 @@
 "use client";
 
 import Link from "next/link";
-import React, { FormEvent, useEffect, useState } from "react";
+import React, { FormEvent, useEffect, useRef, useState } from "react";
 import { useAuth } from "../../../lib/auth";
-import { assessmentApi, type AssignmentOptions } from "../assessment-api";
+import {
+  assessmentApi,
+  AssessmentApiError,
+  type AssignmentOptions,
+} from "../assessment-api";
 import css from "../assessment.module.css";
+
+type Outcome =
+  | "editing"
+  | "optionsUnavailable"
+  | "saving"
+  | "unconfirmed"
+  | "denied"
+  | "invalid"
+  | { id: string };
 
 export default function AssignAssessmentPage() {
   const { organisationId, permissions } = useAuth();
   const [options, setOptions] = useState<AssignmentOptions | null>(null);
   const [candidateId, setCandidateId] = useState("");
   const [examId, setExamId] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [created, setCreated] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [outcome, setOutcome] = useState<Outcome>("editing");
+  const submitted = useRef(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const feedback = useRef<HTMLDivElement>(null);
+  const canInspect = permissions.includes("exam_assignment.read");
+  const locked = outcome !== "editing";
+  const created = typeof outcome === "object" ? outcome.id : null;
   const [reload, setReload] = useState(0);
   const allowed = [
     "exam_assignment.manage",
@@ -23,8 +40,8 @@ export default function AssignAssessmentPage() {
   useEffect(() => {
     let cancelled = false;
     setOptions(null);
-    setError(null);
-    setCreated(null);
+    setOutcome("editing");
+    submitted.current = false;
     setCandidateId("");
     setExamId("");
     if (!organisationId || !allowed) return;
@@ -33,13 +50,8 @@ export default function AssignAssessmentPage() {
       .then((value) => {
         if (!cancelled) setOptions(value);
       })
-      .catch((cause: unknown) => {
-        if (!cancelled)
-          setError(
-            cause instanceof Error
-              ? cause.message
-              : "Assignment options are unavailable.",
-          );
+      .catch(() => {
+        if (!cancelled) setOutcome("optionsUnavailable");
       });
     return () => {
       cancelled = true;
@@ -50,6 +62,22 @@ export default function AssignAssessmentPage() {
       (exam) => exam.classification === "PRACTICE",
     ) ?? [];
   const selected = exams.find((exam) => exam.id === examId);
+  useEffect(() => {
+    // Let staff keep focus if they moved elsewhere while the write was pending.
+    if (
+      document.activeElement === document.body ||
+      document.activeElement === heading.current
+    )
+      feedback.current?.focus();
+  }, [outcome]);
+
+  function chooseAgain() {
+    heading.current?.focus();
+    setOptions(null);
+    setOutcome("editing");
+    setReload((value) => value + 1);
+  }
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (
@@ -57,33 +85,46 @@ export default function AssignAssessmentPage() {
       !allowed ||
       !candidateId ||
       !selected ||
-      busy ||
-      created
+      locked ||
+      submitted.current
     )
       return;
-    setBusy(true);
-    setError(null);
+    // A second submit can arrive before React disables the controls.
+    // Only loading fresh choices can unlock this form again.
+    submitted.current = true;
+    setOutcome("saving");
     try {
       const result = await assessmentApi.assign(
         organisationId,
         candidateId,
         selected.id,
       );
-      setCreated(result.id);
+      if (
+        result?.status === "ASSIGNED" &&
+        typeof result.id === "string" &&
+        /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(result.id)
+      ) {
+        setOutcome({ id: result.id });
+      } else {
+        setOutcome("unconfirmed");
+      }
     } catch (cause) {
-      setError(
-        `${cause instanceof Error ? cause.message : "The assignment could not be confirmed."} Inspect existing assignments before retrying to avoid a duplicate.`,
-      );
-    } finally {
-      setBusy(false);
+      const status = cause instanceof AssessmentApiError ? cause.status : null;
+      if (status === 401 || status === 403) setOutcome("denied");
+      else if (status === 422 || status === 409) setOutcome("invalid");
+      else setOutcome("unconfirmed");
     }
   }
   return (
-    <section>
-      <p>
-        <Link href="/institution/overview">← Institution inspection</Link>
-      </p>
-      <h1>Assign a practice assessment</h1>
+    <section style={{ overflowWrap: "anywhere" }}>
+      {canInspect && (
+        <p>
+          <Link href="/institution/overview">← Institution inspection</Link>
+        </p>
+      )}
+      <h1 tabIndex={-1} ref={heading}>
+        Assign a practice assessment
+      </h1>
       <p>
         Select an active candidate and an existing deliverable practice exam.
         The assignment pins the exact published exam version; it does not create
@@ -96,15 +137,7 @@ export default function AssignAssessmentPage() {
         </p>
       ) : (
         <>
-          {error && (
-            <div className={css.error} role="alert">
-              <p>{error}</p>
-              <button onClick={() => setReload((value) => value + 1)}>
-                Reload assignment options
-              </button>
-            </div>
-          )}
-          {!options && !error && (
+          {!options && outcome === "editing" && (
             <p role="status">
               Loading active candidates and deliverable exams…
             </p>
@@ -118,6 +151,7 @@ export default function AssignAssessmentPage() {
           {options && options.candidates.length > 0 && exams.length > 0 && (
             <form
               className={`${css.form} ${css.card}`}
+              style={{ gridTemplateColumns: "minmax(0, 1fr)" }}
               onSubmit={(event) => void submit(event)}
             >
               <label>
@@ -125,7 +159,8 @@ export default function AssignAssessmentPage() {
                 <select
                   required
                   value={candidateId}
-                  disabled={busy || Boolean(created)}
+                  disabled={locked}
+                  style={{ minWidth: 0 }}
                   onChange={(event) => setCandidateId(event.target.value)}
                 >
                   <option value="">Select an active candidate</option>
@@ -141,7 +176,8 @@ export default function AssignAssessmentPage() {
                 <select
                   required
                   value={examId}
-                  disabled={busy || Boolean(created)}
+                  disabled={locked}
+                  style={{ minWidth: 0 }}
                   onChange={(event) => setExamId(event.target.value)}
                 >
                   <option value="">Select a deliverable practice exam</option>
@@ -169,26 +205,79 @@ export default function AssignAssessmentPage() {
                   )}
                 </div>
               )}
-              <button
-                disabled={busy || Boolean(created) || !candidateId || !selected}
-              >
+              <button disabled={locked || !candidateId || !selected}>
                 {created
                   ? "Assessment assigned"
-                  : busy
+                  : outcome === "saving"
                     ? "Assigning assessment…"
                     : "Assign assessment"}
               </button>
             </form>
           )}
-          {created && (
-            <div className={css.notice} role="status">
-              <p>
-                Assessment assigned. The candidate can now open it in My exams.
-              </p>
-              <p>Assignment reference: {created}</p>
-              <Link href="/institution/overview">
-                Inspect assignments and submitted attempts →
-              </Link>
+          {outcome === "saving" && <p role="status">Saving the assignment…</p>}
+          {locked && outcome !== "saving" && (
+            <div
+              ref={feedback}
+              tabIndex={-1}
+              className={created ? css.notice : css.error}
+              role={created ? "status" : "alert"}
+            >
+              {created && (
+                <>
+                  <p>
+                    Assessment assigned. The candidate can now open it in My
+                    exams.
+                  </p>
+                  <p>Assignment reference: {created}</p>
+                </>
+              )}
+              {outcome === "optionsUnavailable" && (
+                <p>
+                  Assignment options are unavailable. Check your connection and
+                  reload the options.
+                </p>
+              )}
+              {outcome === "invalid" && (
+                <p>
+                  The selection was refused. Reload the options and check the
+                  candidate and exam version.
+                </p>
+              )}
+              {outcome === "denied" && (
+                <p>
+                  You do not have permission to make this assignment. Contact
+                  your institution administrator.
+                </p>
+              )}
+              {outcome === "unconfirmed" && (
+                <>
+                  <p>
+                    <strong>Assignment not confirmed.</strong> It may already
+                    exist.
+                  </p>
+                  <p>
+                    {canInspect
+                      ? "Check existing assignments for this candidate and exam version before assigning again. If unsure, ask your institution administrator."
+                      : "Ask an authorised member of staff at your institution to check the candidate and exam version before assigning again."}
+                  </p>
+                </>
+              )}
+              {outcome !== "denied" && (
+                <div className={css.actions}>
+                  {canInspect && (created || outcome === "unconfirmed") && (
+                    <Link href="/institution/overview">
+                      Inspect existing assignments
+                    </Link>
+                  )}
+                  <button type="button" onClick={chooseAgain}>
+                    {created
+                      ? "Assign another assessment"
+                      : outcome === "unconfirmed"
+                        ? "Choose again after checking"
+                        : "Reload assignment options"}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </>

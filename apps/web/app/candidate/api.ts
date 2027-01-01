@@ -248,9 +248,14 @@ export const candidateApi = {
     request<CandidateAssignment[]>("/exam-assignments", { signal }),
   attempt: (attemptId: string) =>
     request<CandidateAttempt>(`/exam-attempts/${attemptId}`),
-  createAttempt: (assignmentId: string, bundesland?: string) =>
+  createAttempt: (
+    assignmentId: string,
+    bundesland?: string,
+    signal?: AbortSignal,
+  ) =>
     request<CandidateAttempt>(`/exam-assignments/${assignmentId}/attempts`, {
       method: "POST",
+      signal,
       ...(bundesland ? { body: JSON.stringify({ bundesland }) } : {}),
     }),
   lidPracticeResult: (attemptId: string) =>

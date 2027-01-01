@@ -12,7 +12,8 @@ import React, {
 } from "react";
 import { useAuth } from "../../../../lib/auth";
 import { pilotActive } from "../../../../lib/access";
-import type { LidPracticeAssignment } from "../../../../lib/lid-practice";
+import { assignmentView } from "../../assignment-view";
+import { useAssignmentViews } from "../../use-assignment-views";
 import { WriterPanel, type WriterPhase } from "./writer-panel";
 import { LidPracticeResultPanel } from "./lid-practice-result";
 import {
@@ -21,6 +22,7 @@ import {
   isDefiniteSubmissionRejection,
   type RuntimeState as RuntimeDto,
   type CandidateWriter,
+  type CandidateAssignment,
 } from "../../api";
 import {
   AudioResponseControl,
@@ -126,6 +128,48 @@ function safeError(cause: unknown, german = false): string {
   return "The runtime is temporarily unavailable.";
 }
 
+const preparationMessages = {
+  prepare: [
+    "The server will check availability when you prepare the exam.",
+    "Der Server prüft die Verfügbarkeit, wenn Sie die Übung vorbereiten.",
+  ],
+  future: [
+    "This exam is not yet available. Wait for the preparation window to open.",
+    "Diese Übung ist noch nicht verfügbar. Bitte warten Sie bis zum Beginn des Zeitfensters.",
+  ],
+  expired: [
+    "The preparation window has expired.",
+    "Das Zeitfenster für die Vorbereitung ist abgelaufen.",
+  ],
+  cancelled: ["This exam has been cancelled.", "Diese Übung wurde abgesagt."],
+  completed: ["This exam is completed.", "Diese Übung ist abgeschlossen."],
+  unknown: [
+    "We cannot confirm availability. Contact your institution.",
+    "Die Verfügbarkeit ist unklar. Wenden Sie sich an Ihre Institution.",
+  ],
+  limit: [
+    "No attempts remaining. Contact your institution.",
+    "Keine Versuche mehr verfügbar. Wenden Sie sich an Ihre Institution.",
+  ],
+  ready: ["An attempt is ready.", "Ein Versuch ist vorbereitet."],
+  resume: ["An attempt is in progress.", "Ein Versuch läuft bereits."],
+  submitted: ["Your attempt was submitted.", "Ihr Versuch wurde abgegeben."],
+};
+
+const germanLinks = {
+  ready: "Vorbereitung fortsetzen",
+  resume: "Übung fortsetzen",
+  submitted: "Abgabe ansehen",
+};
+
+async function readAssignment(id: string, signal: AbortSignal) {
+  const rows = await candidateApi.assignments(signal);
+  const matches = rows.filter((row) => row.id === id);
+  if (matches.length !== 1 || !Array.isArray(matches[0].attempts))
+    throw new CandidateApiError(404, "assignment unavailable");
+  return matches[0];
+}
+
 function isExpired(cause: unknown): boolean {
   return (
     cause instanceof CandidateApiError &&
@@ -157,10 +201,19 @@ export default function CandidateExamRuntimePage() {
   const responseHelpId = `${promptId}-help`;
   const errorId = `${promptId}-error`;
   const [screen, setScreen] = useState<Screen>("loading");
-  const [lidAssignmentInfo, setLidAssignmentInfo] = useState<{
+  const [assignmentInfo, setAssignmentInfo] = useState<{
     context: string | null;
-    assignment: LidPracticeAssignment;
+    assignment: CandidateAssignment;
   } | null>(null);
+  const preparationRequest = useRef<AbortController | null>(null);
+  const preparationStatus = useRef<HTMLParagraphElement>(null);
+  const retainFocus = useCallback((element: HTMLElement | null) => {
+    if (!element) return;
+    return () => {
+      if (document.activeElement === element)
+        preparationStatus.current?.focus();
+    };
+  }, []);
   const [practiceState, setPracticeState] = useState("");
   const [attemptId, setAttemptId] = useState<string | null>(
     assignmentId ? null : routeId,
@@ -354,10 +407,15 @@ export default function CandidateExamRuntimePage() {
     practiceOutbox.attemptId === attemptId
       ? practiceOutbox.bindingIds
       : null;
-  const lidAssignment =
-    lidAssignmentInfo?.context === contextKey
-      ? lidAssignmentInfo?.assignment
+  const assignment =
+    assignmentInfo?.context === contextKey &&
+    assignmentInfo.assignment.id === assignmentId
+      ? assignmentInfo.assignment
       : null;
+  const lidAssignment = assignment?.lid_practice;
+  const [view] = useAssignmentViews(
+    assignment && !attemptId && screen === "prestart" ? [assignment] : [],
+  );
   const initialGerman = germanRoute || pilotActive(user);
   const germanPractice = initialGerman || Boolean(lidForm || lidAssignment);
   const selectedPracticeState = lidAssignment?.bundeslaender.find(
@@ -419,45 +477,35 @@ export default function CandidateExamRuntimePage() {
   );
 
   useEffect(() => {
-    let active = true;
     if (!accountScope) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const failed = (cause: unknown) => {
+      if (!signal.aborted && currentContext.current === contextKey) {
+        setError(safeError(cause, initialGerman));
+        setScreen("unavailable");
+      }
+    };
+    setStarting(false);
     if (assignmentId) {
-      candidateApi
-        .assignments()
-        .then((rows) => {
-          if (!active) return;
-          const assignment = rows.find((row) => row.id === assignmentId);
-          if (!assignment)
-            throw new CandidateApiError(404, "assignment unavailable");
+      readAssignment(assignmentId, signal)
+        .then((assignment) => {
+          if (signal.aborted || currentContext.current !== contextKey) return;
           setPracticeState("");
-          setLidAssignmentInfo(
-            assignment.lid_practice
-              ? {
-                  context: currentContext.current,
-                  assignment: assignment.lid_practice,
-                }
-              : null,
-          );
+          setAssignmentInfo({ context: contextKey, assignment });
           setScreen("prestart");
         })
-        .catch((cause: unknown) => {
-          if (active) {
-            setError(safeError(cause, initialGerman));
-            setScreen("unavailable");
-          }
-        });
+        .catch(failed);
     } else {
-      loadRuntime(routeId).catch((cause: unknown) => {
-        if (active) {
-          setError(safeError(cause, initialGerman));
-          setScreen("unavailable");
-        }
-      });
+      loadRuntime(routeId).catch(failed);
     }
     return () => {
-      active = false;
+      controller.abort();
+      preparationRequest.current?.abort();
+      preparationRequest.current = null;
     };
   }, [
+    contextKey,
     assignmentId,
     routeId,
     accountScope,
@@ -1142,23 +1190,68 @@ export default function CandidateExamRuntimePage() {
   ]);
 
   async function prepareAttempt() {
-    if (!assignmentId || (lidAssignment && !selectedPracticeState)) return;
+    if (
+      !assignment ||
+      !contextKey ||
+      currentContext.current !== contextKey ||
+      preparationRequest.current ||
+      view?.kind !== "prepare" ||
+      (lidAssignment && !selectedPracticeState)
+    )
+      return;
+
+    preparationStatus.current?.focus();
+    // A backgrounded tab may have missed the end of its preparation window.
+    if (assignmentView(assignment, Date.now()).kind !== "prepare") {
+      setAssignmentInfo({ context: contextKey, assignment });
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    preparationRequest.current = controller;
+    let openingAttempt = false;
+    const active = () =>
+      !signal.aborted && currentContext.current === contextKey;
     setStarting(true);
     setError(null);
     try {
+      // Only an explicit click rechecks the server snapshot. A newly discovered
+      // attempt must be opened deliberately, never prepared a second time.
+      const fresh = await readAssignment(assignment.id, signal);
+      if (!active()) return;
+      setAssignmentInfo({ context: contextKey, assignment: fresh });
+      if (assignmentView(fresh, Date.now()).kind !== "prepare") return;
+      const code = selectedPracticeState?.code;
+      if (
+        Boolean(fresh.lid_practice) !== Boolean(lidAssignment) ||
+        (fresh.lid_practice &&
+          !fresh.lid_practice.bundeslaender.some(
+            (state) => state.code === code && state.available,
+          ))
+      )
+        throw new CandidateApiError(409, "assignment changed");
+
       const attempt = await candidateApi.createAttempt(
-        assignmentId,
-        selectedPracticeState?.code,
+        assignment.id,
+        code,
+        signal,
       );
-      await loadRuntime(attempt.id, "prestart");
+      if (!active()) return;
+      if (!attempt.id) throw new CandidateApiError(409, "attempt unavailable");
+      // The attempt route loads the current runtime and owns the writer.
       router.replace(
         `/candidate/exams/${lidAssignment ? "de-" : ""}${attempt.id}`,
       );
+      openingAttempt = true;
     } catch (cause) {
-      setError(safeError(cause, Boolean(lidAssignment || lidForm)));
-      setScreen("prestart");
+      if (!active()) return;
+      setError(safeError(cause, germanPractice));
+      setScreen("unavailable");
     } finally {
-      setStarting(false);
+      if (active() && !openingAttempt) {
+        preparationRequest.current = null;
+        setStarting(false);
+      }
     }
   }
 
@@ -1609,6 +1702,8 @@ export default function CandidateExamRuntimePage() {
 
   if (
     screen === "loading" ||
+    (screen === "prestart" &&
+      (assignmentId ? !view : runtimeContext !== contextKey)) ||
     (screen === "runtime" && runtimeContext !== contextKey)
   )
     return (
@@ -1630,14 +1725,13 @@ export default function CandidateExamRuntimePage() {
         </p>
         <button
           type="button"
-          lang="de"
           onClick={() => {
             setError(null);
             setScreen("loading");
             setLoadRetry((value) => value + 1);
           }}
         >
-          Erneut versuchen
+          {germanPractice ? "Erneut versuchen" : "Try again"}
         </button>{" "}
         <Link href="/candidate">
           {germanPractice ? "Zurück zu meinen Prüfungen" : "Back to my exams"}
@@ -1647,6 +1741,12 @@ export default function CandidateExamRuntimePage() {
   if (screen === "prestart") {
     const duration = runtime?.runtime_plan.duration_seconds;
     const german = Boolean(lidForm || lidAssignment);
+    const existing =
+      view?.kind === "ready" ||
+      view?.kind === "resume" ||
+      view?.kind === "submitted"
+        ? view.kind
+        : null;
     return (
       <main
         lang={german ? "de" : undefined}
@@ -1674,35 +1774,39 @@ export default function CandidateExamRuntimePage() {
             bleibt für diesen Versuch festgelegt.
           </p>
         )}
-        <p>
-          {german
-            ? "Die Bearbeitungszeit beginnt erst, wenn Sie die Übung starten."
-            : "This pre-start screen does not start the attempt or begin the timer."}
-        </p>
-        <p>
-          {german
-            ? "Verfügbarkeit vom Server bestätigt."
-            : "Availability: confirmed by the server."}
-        </p>
-        <p>
-          {german
-            ? duration
-              ? `Bearbeitungszeit: ${Math.ceil(duration / 60)} Minuten`
-              : "Der Server legt die Bearbeitungszeit fest."
-            : `Duration: ${duration ? `${Math.ceil(duration / 60)} minutes` : "Server-defined"}`}
-        </p>
-        <p>
-          {german
-            ? "Die Fragen erscheinen, sobald der Server den Start bestätigt hat."
-            : "Content is delivered only after the server confirms the start operation."}
-        </p>
-        <h2>{german ? "Hinweise" : "Instructions"}</h2>
-        <p>
-          {german
-            ? "Wählen Sie zu jeder Frage eine Antwort. Der Server speichert Ihren Fortschritt."
-            : "Answer each question using the supported response control. Your progress is saved by the server."}
-        </p>
-        {lidAssignment && !attemptId && (
+        {view && (
+          <p role="status" tabIndex={-1} ref={preparationStatus}>
+            {preparationMessages[view.kind][german ? 1 : 0]}
+          </p>
+        )}
+        {(!view || view.kind === "prepare" || view.kind === "ready") && (
+          <>
+            <p>
+              {german
+                ? "Die Bearbeitungszeit beginnt erst, wenn Sie die Übung starten."
+                : "This pre-start screen does not start the attempt or begin the timer."}
+            </p>
+            <p>
+              {german
+                ? duration
+                  ? `Bearbeitungszeit: ${Math.ceil(duration / 60)} Minuten`
+                  : "Der Server legt die Bearbeitungszeit fest."
+                : `Duration: ${duration ? `${Math.ceil(duration / 60)} minutes` : "Server-defined"}`}
+            </p>
+            <p>
+              {german
+                ? "Die Fragen erscheinen, sobald der Server den Start bestätigt hat."
+                : "Content is delivered only after the server confirms the start operation."}
+            </p>
+            <h2>{german ? "Hinweise" : "Instructions"}</h2>
+            <p>
+              {german
+                ? "Wählen Sie zu jeder Frage eine Antwort. Der Server speichert Ihren Fortschritt."
+                : "Answer each question using the supported response control. Your progress is saved by the server."}
+            </p>
+          </>
+        )}
+        {lidAssignment && view?.kind === "prepare" && (
           <>
             <p id="practice-state-help">
               Wählen Sie ein Bundesland für diese Übung. Bundesländer mit zu
@@ -1711,6 +1815,7 @@ export default function CandidateExamRuntimePage() {
             <label>
               Bundesland für die Übung
               <select
+                ref={retainFocus}
                 aria-describedby="practice-state-help"
                 value={practiceState}
                 disabled={starting}
@@ -1742,9 +1847,10 @@ export default function CandidateExamRuntimePage() {
           />
         )}
         {error && <p role="alert">{error}</p>}
-        {!attemptId ? (
+        {view?.kind === "prepare" ? (
           <button
             type="button"
+            ref={retainFocus}
             onClick={prepareAttempt}
             disabled={
               starting || Boolean(lidAssignment && !selectedPracticeState)
@@ -1758,7 +1864,11 @@ export default function CandidateExamRuntimePage() {
                 ? "Preparing exam…"
                 : "Prepare exam"}
           </button>
-        ) : (
+        ) : existing && view?.href ? (
+          <Link href={view.href}>
+            {german ? germanLinks[existing] : view.label}
+          </Link>
+        ) : attemptId ? (
           <button
             type="button"
             onClick={startAttempt}
@@ -1772,6 +1882,13 @@ export default function CandidateExamRuntimePage() {
                 ? "Starting exam…"
                 : "Start exam"}
           </button>
+        ) : null}
+        {view && (
+          <p>
+            <Link href="/candidate">
+              {german ? "Zurück zu meinen Prüfungen" : "Back to my exams"}
+            </Link>
+          </p>
         )}
       </main>
     );

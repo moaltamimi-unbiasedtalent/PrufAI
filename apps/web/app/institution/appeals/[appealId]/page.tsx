@@ -5,6 +5,7 @@ import { useAuth } from "../../../../lib/auth";
 import Link from "next/link";
 import React, { FormEvent, useEffect, useRef, useState } from "react";
 import {
+  validId,
   appealActions,
   appealApi,
   appealEvidenceComplete,
@@ -12,14 +13,30 @@ import {
   type AppealDetail,
   type AppealEvidence,
 } from "../appeal-api";
+import {
+  invalid,
+  pins,
+  readProblem,
+  validDetail,
+  validEvidence,
+} from "../workspace";
 import css from "../../assessment.module.css";
 
 type Props = { params: Promise<{ appealId: string }> };
 
 export default function AppealWorkspacePage({ params }: Props) {
+  const { appealId } = React.use(params);
+  return <AppealWorkspace key={appealId} appealId={appealId} />;
+}
+
+function AppealWorkspace({ appealId }: { appealId: string }) {
+  const previous = useRef<ReturnType<typeof pins> | null>(null);
+  const title = useRef<HTMLHeadingElement>(null);
+  const evidenceTitle = useRef<HTMLHeadingElement>(null);
   const [appeal, setAppeal] = useState<AppealDetail | null>(null);
-  const [message, setMessage] = useState("Loading appeal…");
+
   const { organisationId, permissions } = useAuth();
+  const canRead = permissions.includes("appeal.read");
   const [reload, setReload] = useState(0);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -30,60 +47,67 @@ export default function AppealWorkspacePage({ params }: Props) {
   const canInspectEvidence = canInspectAppealEvidence(permissions);
   const operations = useRef<Record<string, string>>({});
   useEffect(() => {
-    let cancelled = false;
-    setAppeal(null);
-    setError(null);
-    setMessage("Loading appeal…");
-    void params.then(({ appealId }) => {
-      if (!organisationId) {
-        setMessage("Organisation context is required.");
-        return;
-      }
-      appealApi
-        .detail(organisationId, appealId)
-        .then((value) => {
-          if (!cancelled) {
-            setAppeal(value);
-            setMessage("");
-          }
-        })
-        .catch((cause: unknown) => {
-          if (!cancelled) {
-            setMessage("");
-            setError(
-              cause instanceof Error
-                ? cause.message
-                : "Appeal could not be loaded.",
-            );
-          }
-        });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [organisationId, params, reload]);
-  useEffect(() => {
-    let cancelled = false;
-    setEvidence(null);
-    setEvidenceError(null);
-    if (!organisationId || !appeal || !canInspectEvidence) return;
-    void appealApi
-      .evidence(organisationId, appeal.id)
+    if (!organisationId || !canRead || !validId(appealId)) {
+      setError(invalid);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    appealApi
+      .detail(organisationId, appealId, signal)
       .then((value) => {
-        if (!cancelled) setEvidence(value);
+        if (signal.aborted) return;
+        if (!validDetail(value, appealId, previous.current)) {
+          setError(invalid);
+          return;
+        }
+        previous.current = pins(value);
+        setAppeal(value);
       })
       .catch((cause: unknown) => {
-        if (!cancelled)
-          setEvidenceError(
-            cause instanceof Error
-              ? cause.message
-              : "The exact challenged response and score evidence is unavailable.",
-          );
+        if (!signal.aborted) setError(readProblem(cause));
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
+  }, [organisationId, canRead, appealId, reload]);
+
+  useEffect(() => {
+    if (!organisationId || !appeal || !canInspectEvidence) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    appealApi
+      .evidence(organisationId, appeal.id, signal)
+      .then((value) => {
+        if (signal.aborted) return;
+        if (!validEvidence(appeal, value)) {
+          setEvidenceError(invalid);
+          return;
+        }
+        setEvidence(value);
+      })
+      .catch((cause: unknown) => {
+        if (!signal.aborted) setEvidenceError(readProblem(cause));
+      });
+    return () => controller.abort();
   }, [organisationId, appeal, canInspectEvidence, evidenceReload]);
+
+  function reloadAppeal() {
+    setAppeal(null);
+    setError(null);
+    setEvidence(null);
+    setEvidenceError(null);
+    setReload((value) => value + 1);
+  }
+  function refresh(event: React.MouseEvent<HTMLButtonElement>) {
+    if (document.activeElement === event.currentTarget) title.current?.focus();
+    reloadAppeal();
+  }
+  function retryEvidence(event: React.MouseEvent<HTMLButtonElement>) {
+    if (document.activeElement === event.currentTarget)
+      evidenceTitle.current?.focus();
+    setEvidenceError(null);
+    setEvidenceReload((value) => value + 1);
+  }
+
   async function startReview() {
     if (
       !appeal ||
@@ -96,12 +120,10 @@ export default function AppealWorkspacePage({ params }: Props) {
     setError(null);
     try {
       await appealApi.review(organisationId, appeal.id);
-      setReload((value) => value + 1);
-    } catch (cause) {
+      reloadAppeal();
+    } catch {
       setError(
-        cause instanceof Error
-          ? cause.message
-          : "The appeal changed; refresh before continuing.",
+        "Review could not be confirmed. Refresh the appeal before deciding whether to try again.",
       );
     } finally {
       setBusy(false);
@@ -125,12 +147,10 @@ export default function AppealWorkspacePage({ params }: Props) {
     const operation = (operations.current[key] ??= crypto.randomUUID());
     try {
       await appealApi.reject(organisationId, appeal, reason.trim(), operation);
-      setReload((value) => value + 1);
-    } catch (cause) {
+      reloadAppeal();
+    } catch {
       setError(
-        cause instanceof Error
-          ? cause.message
-          : "Adjudication could not be confirmed. Refresh before continuing.",
+        "Adjudication could not be confirmed. Refresh the appeal before deciding whether to try again.",
       );
     } finally {
       setBusy(false);
@@ -141,22 +161,34 @@ export default function AppealWorkspacePage({ params }: Props) {
       style={{
         maxWidth: 960,
         margin: "0 auto",
-        padding: "3rem 1.5rem",
+        paddingBlock: "2rem",
         overflowWrap: "anywhere",
       }}
     >
       <p style={{ letterSpacing: "0.08em", textTransform: "uppercase" }}>
         Institution review
       </p>
-      <h1>Appeal workspace</h1>
+      <h1 ref={title} tabIndex={-1}>
+        Appeal workspace
+      </h1>
       <p>
         <Link href="/institution/appeals">← Appeals queue</Link>
       </p>
-      {message && <p role="status">{message}</p>}
+      {!error &&
+        (!appeal ? (
+          <p role="status">Loading appeal…</p>
+        ) : (
+          <>
+            <button type="button" disabled={busy} onClick={refresh}>
+              Refresh appeal
+            </button>
+            <p role="status">Appeal loaded.</p>
+          </>
+        ))}
       {error && (
         <div className={css.error} role="alert">
           <p>{error}</p>
-          <button onClick={() => setReload((value) => value + 1)}>
+          <button type="button" disabled={busy} onClick={refresh}>
             Refresh appeal
           </button>
         </div>
@@ -183,7 +215,7 @@ export default function AppealWorkspacePage({ params }: Props) {
             <p>{appeal.grounds}</p>
           </section>
           <section aria-labelledby="objective-evidence" className={css.card}>
-            <h2 id="objective-evidence">
+            <h2 id="objective-evidence" tabIndex={-1} ref={evidenceTitle}>
               Challenged objective response and score
             </h2>
             <p>
@@ -200,7 +232,7 @@ export default function AppealWorkspacePage({ params }: Props) {
             ) : evidenceError ? (
               <div className={css.error} role="alert">
                 <p>{evidenceError}</p>
-                <button onClick={() => setEvidenceReload((value) => value + 1)}>
+                <button type="button" onClick={retryEvidence}>
                   Retry challenged evidence
                 </button>
               </div>
@@ -210,6 +242,7 @@ export default function AppealWorkspacePage({ params }: Props) {
               </p>
             ) : (
               <>
+                <p role="status">Challenged evidence loaded.</p>
                 <AppealEvidencePanel evidence={evidence} />
                 {!appealEvidenceComplete(appeal, evidence) && (
                   <p className={css.error} role="alert">
@@ -249,6 +282,7 @@ export default function AppealWorkspacePage({ params }: Props) {
             appealEvidenceComplete(appeal, evidence) && (
               <form
                 className={`${css.form} ${css.card}`}
+                style={{ gridTemplateColumns: "minmax(0, 1fr)" }}
                 onSubmit={(event) => void reject(event)}
               >
                 <h2>Adjudicate reviewed appeal</h2>
@@ -257,7 +291,7 @@ export default function AppealWorkspacePage({ params }: Props) {
                   exact current appeal version and evidence checksum. It does
                   not change the score.
                 </p>
-                <label>
+                <label style={{ gridTemplateColumns: "minmax(0, 1fr)" }}>
                   Decision reason
                   <textarea
                     required

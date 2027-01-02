@@ -81,7 +81,7 @@ export type AppealQueueRow = Pick<
   "id" | "status" | "challenged_result_version_id"
 >;
 
-const statuses = new Set([
+export const appealStatuses = new Set([
   "DRAFT",
   "SUBMITTED",
   "UNDER_REVIEW",
@@ -92,21 +92,18 @@ const statuses = new Set([
   "WITHDRAWN",
   "CLOSED",
 ]);
-const validId = (value: unknown): value is string =>
+export const validId = (value: unknown): value is string =>
   typeof value === "string" &&
   /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value);
-const validChecksum = (value: unknown): value is string =>
+export const validChecksum = (value: unknown): value is string =>
   typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
-async function list(
-  organisationId: string,
-  signal: AbortSignal,
-  previous: ReadonlyMap<string, string>,
-) {
-  const response = await authenticatedFetch(
-    `/api/v1/organisations/${organisationId}/appeals`,
-    { signal, cache: "no-store" },
-  );
+// Institution reads never need to decode an error body.
+async function read<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const response = await authenticatedFetch(path, {
+    signal,
+    cache: "no-store",
+  });
   if (!response.ok) throw new AssessmentApiError(response.status);
   if (
     response.status !== 200 ||
@@ -114,9 +111,20 @@ async function list(
     response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !==
       "application/json"
   )
-    return null;
+    throw new Error("Invalid appeal response");
 
-  const items: unknown = await response.json();
+  return response.json();
+}
+
+async function list(
+  organisationId: string,
+  signal: AbortSignal,
+  previous: ReadonlyMap<string, string>,
+) {
+  const items = await read<unknown>(
+    `/api/v1/organisations/${organisationId}/appeals`,
+    signal,
+  );
   if (!Array.isArray(items)) return null;
   const seen = new Set<string>();
   const bindings = new Map(previous);
@@ -140,7 +148,7 @@ async function list(
       !validChecksum(current_checksum) ||
       !Number.isSafeInteger(current_version_number) ||
       current_version_number < 1 ||
-      !statuses.has(status) ||
+      !appealStatuses.has(status) ||
       seen.has(id)
     )
       return null;
@@ -165,13 +173,15 @@ async function list(
 
 export const appealApi = {
   list,
-  detail: (organisationId: string, appealId: string) =>
-    request<AppealDetail>(
+  detail: (organisationId: string, appealId: string, signal?: AbortSignal) =>
+    read<AppealDetail>(
       `/api/v1/organisations/${organisationId}/appeals/${appealId}`,
+      signal,
     ),
-  evidence: (organisationId: string, appealId: string) =>
-    request<AppealEvidence>(
+  evidence: (organisationId: string, appealId: string, signal?: AbortSignal) =>
+    read<AppealEvidence>(
       `/api/v1/organisations/${organisationId}/appeals/${appealId}/evidence`,
+      signal,
     ),
   review: (organisationId: string, appealId: string) =>
     request<{ id: string; status: string }>(

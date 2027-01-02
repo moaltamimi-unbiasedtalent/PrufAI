@@ -76,9 +76,95 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   return (await response.json()) as T;
 }
+export type AppealQueueRow = Pick<
+  AppealSummary,
+  "id" | "status" | "challenged_result_version_id"
+>;
+
+const statuses = new Set([
+  "DRAFT",
+  "SUBMITTED",
+  "UNDER_REVIEW",
+  "INFORMATION_REQUIRED",
+  "ADJUDICATED_UPHELD",
+  "ADJUDICATED_PARTIALLY_UPHELD",
+  "ADJUDICATED_REJECTED",
+  "WITHDRAWN",
+  "CLOSED",
+]);
+const validId = (value: unknown): value is string =>
+  typeof value === "string" &&
+  /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value);
+const validChecksum = (value: unknown): value is string =>
+  typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+
+async function list(
+  organisationId: string,
+  signal: AbortSignal,
+  previous: ReadonlyMap<string, string>,
+) {
+  const response = await authenticatedFetch(
+    `/api/v1/organisations/${organisationId}/appeals`,
+    { signal, cache: "no-store" },
+  );
+  if (!response.ok) throw new AssessmentApiError(response.status);
+  if (
+    response.status !== 200 ||
+    response.headers.has("content-range") ||
+    response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !==
+      "application/json"
+  )
+    return null;
+
+  const items: unknown = await response.json();
+  if (!Array.isArray(items)) return null;
+  const seen = new Set<string>();
+  const bindings = new Map(previous);
+  const rows: AppealQueueRow[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const {
+      id,
+      status,
+      result_id,
+      challenged_result_version_id: version,
+      challenged_result_checksum: checksum,
+      current_version_number,
+      current_checksum,
+    } = item;
+    if (
+      !validId(id) ||
+      !validId(result_id) ||
+      !validId(version) ||
+      !validChecksum(checksum) ||
+      !validChecksum(current_checksum) ||
+      !Number.isSafeInteger(current_version_number) ||
+      current_version_number < 1 ||
+      !statuses.has(status) ||
+      seen.has(id)
+    )
+      return null;
+
+    // Different appeals may challenge the same version. Neither the challenge
+    // nor that version's result and checksum may change on refresh.
+    const challenge = "appeal:" + id;
+    const reference = "version:" + version;
+    const identity = result_id + ":" + checksum;
+    if (
+      (bindings.has(challenge) && bindings.get(challenge) !== version) ||
+      (bindings.has(reference) && bindings.get(reference) !== identity)
+    )
+      return null;
+    seen.add(id);
+    bindings.set(challenge, version);
+    bindings.set(reference, identity);
+    rows.push({ id, status, challenged_result_version_id: version });
+  }
+  return { rows, bindings };
+}
+
 export const appealApi = {
-  list: (organisationId: string) =>
-    request<AppealSummary[]>(`/api/v1/organisations/${organisationId}/appeals`),
+  list,
   detail: (organisationId: string, appealId: string) =>
     request<AppealDetail>(
       `/api/v1/organisations/${organisationId}/appeals/${appealId}`,

@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, use, useEffect, useRef, useState } from "react";
 import { pilotActive } from "../../../../lib/access";
 import { useAuth } from "../../../../lib/auth";
 import {
@@ -11,16 +11,22 @@ import {
   type ReleaseArtifact,
   type ReleaseDetail,
 } from "../release-api";
+import { messages, readProblem, validDetail, validId } from "./detail";
 
 export default function ReleaseDetailPage({
   params,
 }: {
   params: Promise<{ releaseId: string }>;
 }) {
+  const { releaseId } = use(params);
+  return <ReleaseInspection key={releaseId} releaseId={releaseId} />;
+}
+
+function ReleaseInspection({ releaseId }: { releaseId: string }) {
   const { organisationId, permissions, user } = useAuth();
+  const heading = useRef<HTMLHeadingElement>(null);
   const [release, setRelease] = useState<ReleaseDetail | null>(null);
-  const [message, setMessage] = useState("Loading release detail…");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<keyof typeof messages | null>(null);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
@@ -31,33 +37,31 @@ export default function ReleaseDetailPage({
     let cancelled = false;
     setRelease(null);
     setError(null);
-    if (!organisationId || !canRead) {
-      setMessage("Result inspection permission is required.");
+    if (!organisationId || !canRead) return;
+    if (!validId(releaseId)) {
+      setError("invalid");
       return;
     }
-    setMessage("Loading release detail…");
-    void params
-      .then(({ releaseId }) => releaseApi.detail(organisationId, releaseId))
+    void releaseApi
+      .detail(organisationId, releaseId)
       .then((item) => {
-        if (!cancelled) {
-          setRelease(item);
-          setMessage("");
-        }
+        if (cancelled) return;
+        if (validDetail(item, releaseId, organisationId)) setRelease(item);
+        else setError("invalid");
       })
       .catch((cause: unknown) => {
-        if (!cancelled) {
-          setMessage("");
-          setError(
-            cause instanceof Error
-              ? cause.message
-              : "Release detail could not be loaded.",
-          );
-        }
+        if (!cancelled) setError(readProblem(cause));
       });
     return () => {
       cancelled = true;
     };
-  }, [canRead, organisationId, params, reload]);
+  }, [canRead, organisationId, releaseId, reload]);
+
+  function refresh(event: React.MouseEvent<HTMLButtonElement>) {
+    if (document.activeElement === event.currentTarget)
+      heading.current?.focus();
+    setReload((value) => value + 1);
+  }
 
   async function issueStatement() {
     if (
@@ -76,12 +80,9 @@ export default function ReleaseDetailPage({
     try {
       await releaseApi.issueStatement(organisationId, release.id, operation);
       setReload((value) => value + 1);
-    } catch (cause) {
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : "Statement issuance was blocked.",
-      );
+    } catch {
+      setRelease(null);
+      setError("statement");
     } finally {
       setBusy(false);
     }
@@ -92,6 +93,7 @@ export default function ReleaseDetailPage({
     if (
       !organisationId ||
       !release ||
+      busy ||
       !releaseActions(release.status, permissions).revoke
     )
       return;
@@ -107,10 +109,9 @@ export default function ReleaseDetailPage({
         operation,
       );
       setReload((value) => value + 1);
-    } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : "Revocation was blocked.",
-      );
+    } catch {
+      setRelease(null);
+      setError("revoke");
     } finally {
       setBusy(false);
     }
@@ -121,18 +122,25 @@ export default function ReleaseDetailPage({
       <p>
         <Link href="/institution/releases">← Release queue and history</Link>
       </p>
-      <h1>Result release detail</h1>
-      {message && <p role="status">{message}</p>}
-      {error && (
+      <h1 ref={heading} tabIndex={-1}>
+        Result release detail
+      </h1>
+      {!organisationId || !canRead ? (
+        <p role="alert">Result inspection permission is required.</p>
+      ) : error ? (
         <div role="alert">
-          <p>{error}</p>
-          <button onClick={() => setReload((value) => value + 1)}>
+          <p>{messages[error]}</p>
+          {error !== "denied" && (
+            <button onClick={refresh}>Refresh release</button>
+          )}
+        </div>
+      ) : !release ? (
+        <p role="status">Loading release detail…</p>
+      ) : (
+        <>
+          <button disabled={busy} onClick={refresh}>
             Refresh release
           </button>
-        </div>
-      )}
-      {release && (
-        <>
           <p>
             <strong>Recorded status:</strong> {release.status}
           </p>
@@ -212,6 +220,7 @@ export default function ReleaseDetailPage({
               <label>
                 Revocation reason{" "}
                 <input
+                  style={{ maxWidth: "100%", boxSizing: "border-box" }}
                   required
                   maxLength={240}
                   value={reason}

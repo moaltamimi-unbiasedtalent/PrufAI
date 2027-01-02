@@ -19,7 +19,7 @@ export const messages = {
     "Revocation could not be confirmed. Refresh the release before continuing.",
 };
 
-export function readProblem(cause: unknown): keyof typeof messages {
+export function readProblem(cause: unknown) {
   if (cause instanceof ReleaseApiError)
     return cause.status === 401 || cause.status === 403
       ? "denied"
@@ -98,16 +98,13 @@ function validArtifact(
   );
 }
 
-// The shared client types JSON without validating it. Missing collections must
-// never be interpreted as permission to issue a new statement.
-export function validDetail(
-  item: ReleaseDetail,
-  releaseId: string,
-  organisationId: string,
-) {
+export function validSummary(item: ReleaseDetail): item is ReleaseDetail & {
+  assessment_result_id: string;
+  attempt_id: string;
+} {
   if (
     !item ||
-    item.id !== releaseId ||
+    !validId(item.id) ||
     !validId(item.candidate_user_id) ||
     !validId(item.assessment_result_id) ||
     !validId(item.result_version_id) ||
@@ -128,7 +125,7 @@ export function validDetail(
       !(item.status === "RELEASED" && item.effective_status === "BLOCKED")) ||
     (item.supersedes_release_id != null &&
       (!validId(item.supersedes_release_id) ||
-        item.supersedes_release_id === releaseId))
+        item.supersedes_release_id === item.id))
   )
     return false;
   if (item.result_checksum !== undefined && !checksum(item.result_checksum))
@@ -142,7 +139,19 @@ export function validDetail(
   )
     return false;
 
+  return true;
+}
+
+// The shared client types JSON without validating it. Missing collections must
+// never be interpreted as permission to issue a new statement.
+export function validDetail(
+  item: ReleaseDetail,
+  releaseId: string,
+  organisationId: string,
+) {
   return (
+    validSummary(item) &&
+    item.id === releaseId &&
     Array.isArray(item.statements) &&
     item.statements.length <= 1 &&
     item.statements.every(

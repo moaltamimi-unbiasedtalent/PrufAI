@@ -50,6 +50,7 @@ export type ReleasedScore = {
 };
 
 export type ReleaseQueueItem = {
+  candidate_user_id?: string;
   assignment_id: string;
   candidate_name: string | null;
   exam_name: string | null;
@@ -61,6 +62,7 @@ export type ReleaseQueueItem = {
 };
 
 type AssignmentInspection = {
+  candidate_user_id?: string;
   id: string;
   candidate_name: string | null;
   exam_name: string | null;
@@ -112,25 +114,77 @@ const candidateStatuses = new Set([
   "BLOCKED",
 ]);
 
+// The queue depends on complete collections. A partial response cannot establish
+// that a result is absent from history, even if its body parses as an array.
+async function collection<T>(path: string, signal?: AbortSignal): Promise<T[]> {
+  const response = await authenticatedFetch(path, {
+    signal,
+    cache: "no-store",
+  });
+  if (!response.ok)
+    throw new ReleaseApiError(response.status, "Release data unavailable");
+  if (
+    response.status !== 200 ||
+    response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !==
+      "application/json"
+  )
+    throw new Error("Invalid release collection");
+  const rows: unknown = await response.json();
+  if (!Array.isArray(rows)) throw new Error("Invalid release collection");
+  return rows;
+}
+
 export const releaseApi = {
-  list: (organisationId: string) =>
-    request<ResultRelease[]>(
+  list: (organisationId: string, signal?: AbortSignal) =>
+    collection<ReleaseDetail>(
       `/api/v1/organisations/${organisationId}/releases`,
+      signal,
     ),
   detail: (organisationId: string, releaseId: string) =>
     request<ReleaseDetail>(
       `/api/v1/organisations/${organisationId}/releases/${releaseId}`,
     ),
-  queue: async (organisationId: string): Promise<ReleaseQueueItem[]> => {
-    const assignments = await request<AssignmentInspection[]>(
+  queue: async (
+    organisationId: string,
+    signal?: AbortSignal,
+  ): Promise<ReleaseQueueItem[]> => {
+    const assignments = await collection<AssignmentInspection>(
       `/api/v1/organisations/${organisationId}/exam-assignments`,
+      signal,
     );
+    // Validate before flattening. A missing result is not an explicit null.
+    const seenAssignments = new Set<string>(),
+      seenAttempts = new Set<string>();
+    for (const a of assignments) {
+      if (
+        !a ||
+        !routeId(a.id) ||
+        seenAssignments.has(a.id) ||
+        !Array.isArray(a.attempts) ||
+        !(a.candidate_name === null || typeof a.candidate_name === "string") ||
+        !(a.exam_name === null || typeof a.exam_name === "string")
+      )
+        throw new Error("Invalid assignment");
+      seenAssignments.add(a.id);
+      for (const attempt of a.attempts) {
+        if (
+          !attempt ||
+          !routeId(attempt.id) ||
+          seenAttempts.has(attempt.id) ||
+          (attempt.result !== null &&
+            (!attempt.result || typeof attempt.result !== "object"))
+        )
+          throw new Error("Invalid attempt");
+        seenAttempts.add(attempt.id);
+      }
+    }
     return assignments.flatMap((assignment) =>
       assignment.attempts.flatMap((attempt) =>
         attempt.result
           ? [
               {
                 assignment_id: assignment.id,
+                candidate_user_id: assignment.candidate_user_id,
                 candidate_name: assignment.candidate_name,
                 exam_name: assignment.exam_name,
                 attempt_id: attempt.id,
